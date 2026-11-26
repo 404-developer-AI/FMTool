@@ -19,6 +19,7 @@ class PlannedObject:
     method: str             # SDK method name
     kwargs: dict
     is_member: bool = False
+    exists: bool = False    # member already on Sophos — reuse instead of create
 
 
 @dataclass
@@ -38,6 +39,7 @@ class MigrationResult:
     success: bool
     status: str             # migrated, failed, skipped
     objects_created: list = field(default_factory=list)
+    objects_reused: list = field(default_factory=list)
     error: str = None
 
 
@@ -130,7 +132,43 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None):
         plan.action = "skip"
         plan.reason = f"Unknown alias type: {alias_type}"
 
+    if plan.action == "create":
+        _mark_existing_members(plan, existing_names)
+
     return plan
+
+
+# Maps PlannedObject.sophos_type to the get_existing_object_names() category
+_EXISTING_CATEGORY = {
+    "ip_host": "ip_hosts",
+    "ip_host_group": "ip_host_groups",
+    "fqdn_host": "fqdn_hosts",
+    "service": "services",
+    "service_group": "service_groups",
+}
+
+
+def _mark_existing_members(plan, existing_names):
+    """Flag member objects that already exist on Sophos so they are reused.
+
+    This makes a retry after a partial failure possible: members created by
+    the earlier attempt are not created again (which Sophos would reject).
+    """
+    reused = []
+    for obj in plan.objects:
+        if not obj.is_member:
+            continue
+        category = _EXISTING_CATEGORY.get(obj.sophos_type)
+        existing_lower = {n.lower() for n in existing_names.get(category, set())}
+        if obj.sophos_name.lower() in existing_lower:
+            obj.exists = True
+            reused.append(obj.sophos_name)
+    if reused:
+        plan.warnings.append(
+            f"{len(reused)} member object(s) already exist on Sophos and will be "
+            f"reused (probably from an earlier partial migration): {', '.join(reused)}. "
+            "Verify they hold the expected address."
+        )
 
 
 def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
@@ -138,17 +176,31 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
     ips = []
     fqdns = []
     nested = []
+    invalid = []
 
     for addr in addresses:
         if _is_ip_address(addr):
             ips.append(addr)
         elif _is_cidr(addr):
-            # Host alias containing a network — treat as IP host with network type
-            ips.append(addr)
+            # Host alias containing a network — treat as IP host with network type.
+            # Normalize to the network address: Sophos rejects host bits.
+            parsed = _parse_network(addr)
+            if parsed is None:
+                invalid.append(addr)
+                continue
+            normalized = parsed[2]
+            if normalized != addr:
+                plan.warnings.append(
+                    f"Normalized {addr} to network address {normalized}")
+            ips.append(normalized)
         elif _looks_like_fqdn(addr):
             fqdns.append(addr)
         else:
             nested.append(addr)
+
+    if invalid:
+        _mark_invalid(plan, invalid)
+        return
 
     if nested:
         plan.warnings.append(
@@ -245,16 +297,39 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
 
 def _plan_network_alias(plan, sophos_name, addresses, descr, existing_names):
     """Plan migration for a network-type alias."""
-    if len(addresses) == 1:
-        addr = addresses[0]
-        if "/" in addr:
-            ip, bits = addr.split("/")
-            mask = _cidr_to_mask(int(bits))
-        else:
-            ip = addr
-            mask = "255.255.255.255"
-            plan.warnings.append(f"Network alias without CIDR notation, using /32: {addr}")
+    networks = []       # (ip, mask), normalized and de-duplicated
+    seen = set()
+    invalid = []
 
+    for addr in addresses:
+        parsed = _parse_network(addr)
+        if parsed is None:
+            invalid.append(addr)
+            continue
+        ip, mask, normalized = parsed
+        if "/" not in addr:
+            plan.warnings.append(f"Network without CIDR notation, using /32: {addr}")
+        elif normalized != addr:
+            # pfSense accepts host bits (e.g. 10.0.0.5/24) and uses the whole
+            # network; Sophos rejects them, so send the network address.
+            plan.warnings.append(f"Normalized {addr} to network address {normalized}")
+        if normalized in seen:
+            plan.warnings.append(f"Duplicate entry removed: {addr}")
+            continue
+        seen.add(normalized)
+        networks.append((ip, mask))
+
+    if invalid:
+        _mark_invalid(plan, invalid)
+        return
+
+    if not networks:
+        plan.action = "skip"
+        plan.reason = "No valid addresses found"
+        return
+
+    if len(networks) == 1:
+        ip, mask = networks[0]
         plan.objects.append(PlannedObject(
             sophos_type="ip_host",
             sophos_name=sophos_name,
@@ -267,16 +342,8 @@ def _plan_network_alias(plan, sophos_name, addresses, descr, existing_names):
 
     # Multiple networks — individual hosts + group
     member_names = []
-    for i, addr in enumerate(addresses, 1):
-        member_name = _member_name(sophos_name, i, len(addresses))
-        if "/" in addr:
-            ip, bits = addr.split("/")
-            mask = _cidr_to_mask(int(bits))
-        else:
-            ip = addr
-            mask = "255.255.255.255"
-            plan.warnings.append(f"Network without CIDR notation, using /32: {addr}")
-
+    for i, (ip, mask) in enumerate(networks, 1):
+        member_name = _member_name(sophos_name, i, len(networks))
         plan.objects.append(PlannedObject(
             sophos_type="ip_host",
             sophos_name=member_name,
@@ -368,8 +435,13 @@ def execute_alias_migration(client, plan):
         )
 
     created = []
+    reused = []
     try:
         for obj in plan.objects:
+            if obj.exists:
+                reused.append(obj.sophos_name)
+                logger.info("Reusing existing %s: %s", obj.sophos_type, obj.sophos_name)
+                continue
             method = getattr(client, obj.method)
             _retry_on_rate_limit(method, **obj.kwargs)
             created.append(obj.sophos_name)
@@ -380,6 +452,7 @@ def execute_alias_migration(client, plan):
             success=True,
             status="migrated",
             objects_created=created,
+            objects_reused=reused,
         )
     except Exception as e:
         logger.error("Migration failed for alias %s: %s", plan.alias_name, e)
@@ -391,6 +464,7 @@ def execute_alias_migration(client, plan):
             success=False,
             status="failed",
             objects_created=created,
+            objects_reused=reused,
             error=error_msg,
         )
 
@@ -410,6 +484,7 @@ def plan_to_dict(plan):
                 "sophos_name": obj.sophos_name,
                 "method": obj.method,
                 "is_member": obj.is_member,
+                "exists": obj.exists,
             }
             for obj in plan.objects
         ],
@@ -423,6 +498,7 @@ def result_to_dict(result):
         "success": result.success,
         "status": result.status,
         "objects_created": result.objects_created,
+        "objects_reused": result.objects_reused,
         "error": result.error,
     }
 
@@ -457,6 +533,29 @@ def _is_cidr(value):
 def _looks_like_fqdn(value):
     """Check if value looks like a domain name."""
     return bool(re.match(r"^[a-zA-Z0-9]([a-zA-Z0-9\-]*\.)+[a-zA-Z]{2,}$", value))
+
+
+def _parse_network(value):
+    """Parse an IPv4 address or network, normalizing host bits away.
+
+    Returns (network_ip, dotted_mask, "network/prefix") or None if the value
+    is not a valid IPv4 address/network (typos, IPv6, FQDNs, alias names).
+    A bare IP is treated as /32.
+    """
+    try:
+        net = ipaddress.IPv4Network(value, strict=False)
+    except ValueError:
+        return None
+    return str(net.network_address), str(net.netmask), net.with_prefixlen
+
+
+def _mark_invalid(plan, invalid):
+    """Block an alias whose address list contains unusable entries."""
+    plan.action = "manual"
+    plan.reason = (
+        f"Invalid or unsupported address(es): {', '.join(invalid)}. "
+        "Correct them in the pfSense config and re-import, or skip this alias."
+    )
 
 
 def _cidr_to_mask(bits):

@@ -225,12 +225,15 @@ def execute_aliases():
                              "success" if result.success else "fail",
                              result.error if hasattr(result, "error") else None)
 
+                # Track created Sophos objects for rollback — also after a
+                # partial failure, so leftover members can be rolled back.
+                if plan.action == "create" and (result.objects_created or result.objects_reused):
+                    _track_alias_objects(db_path, alias["id"], plan, result)
+                if result.objects_created:
+                    cache_invalidate("existing_object_names")
+
                 if result.success:
                     migrated += 1
-                    cache_invalidate("existing_object_names")
-                    # Track created Sophos objects for rollback
-                    if plan.action == "create" and plan.objects:
-                        _track_alias_objects(db_path, alias["id"], plan)
                 else:
                     failed += 1
 
@@ -248,24 +251,41 @@ def execute_aliases():
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _track_alias_objects(db_path, alias_id, plan):
-    """Track Sophos objects created during alias migration for rollback."""
-    # Insert member objects first
-    member_ids = {}
+def _track_alias_objects(db_path, alias_id, plan, result):
+    """Track Sophos objects of an alias migration for rollback.
+
+    Tracks objects created in this run, plus reused members (left over from an
+    earlier partial migration) that are not tracked for this alias yet.
+    Members are linked to the parent group once the group exists.
+    """
+    conn = get_db(db_path)
+    already_tracked = {
+        (r["sophos_name"].lower(), r["sophos_type"]): r["id"]
+        for r in conn.execute(
+            "SELECT id, sophos_name, sophos_type FROM sophos_objects "
+            "WHERE source_table = 'aliases' AND source_id = ?", (alias_id,)
+        ).fetchall()
+    }
+    conn.close()
+
+    to_track = set(result.objects_created) | set(result.objects_reused)
+    member_ids = []
     parent_id = None
 
     for obj in plan.objects:
+        if obj.sophos_name not in to_track:
+            continue
         sophos_type = SOPHOS_TYPE_MAP.get(obj.sophos_type, obj.sophos_type)
-        if obj.is_member:
+        row_id = already_tracked.get((obj.sophos_name.lower(), sophos_type))
+        if row_id is None:
             row_id = insert_sophos_object(
                 db_path, "aliases", alias_id, obj.sophos_name,
-                sophos_type, is_member=True)
-            member_ids[obj.sophos_name] = row_id
+                sophos_type, is_member=obj.is_member)
+        if obj.is_member:
+            member_ids.append(row_id)
         else:
             # This is the parent (group or standalone object)
-            parent_id = insert_sophos_object(
-                db_path, "aliases", alias_id, obj.sophos_name,
-                sophos_type, is_member=False)
+            parent_id = row_id
 
     # Link members to parent if both exist
     if parent_id and member_ids:
@@ -273,7 +293,7 @@ def _track_alias_objects(db_path, alias_id, plan):
         placeholders = ",".join("?" * len(member_ids))
         conn.execute(
             f"UPDATE sophos_objects SET parent_sophos_id = ? WHERE id IN ({placeholders})",
-            [parent_id] + list(member_ids.values()),
+            [parent_id] + member_ids,
         )
         conn.commit()
         conn.close()

@@ -225,7 +225,8 @@
             if (plan.objects.length > 0) {
                 html += '<div class="planned-objects">';
                 for (const obj of plan.objects) {
-                    const memberTag = obj.is_member ? ' <span class="member-tag">member</span>' : '';
+                    const memberTag = (obj.is_member ? ' <span class="member-tag">member</span>' : '') +
+                                      (obj.exists ? ' <span class="member-tag">exists — reused</span>' : '');
                     html += `<div class="planned-object">`;
                     html += `<span class="object-type">${escapeHtml(obj.sophos_type)}</span>`;
                     html += `<span class="object-name">${escapeHtml(obj.sophos_name)}</span>`;
