@@ -1349,6 +1349,12 @@ def delete_sophos_object_rows(db_path, sophos_object_ids):
         return 0
     conn = get_db(db_path)
     placeholders = ",".join("?" * len(sophos_object_ids))
+    # Detach members first: their parent_sophos_id references these rows
+    conn.execute(
+        f"UPDATE sophos_objects SET parent_sophos_id = NULL "
+        f"WHERE parent_sophos_id IN ({placeholders})",
+        list(sophos_object_ids),
+    )
     cur = conn.execute(
         f"DELETE FROM sophos_objects WHERE id IN ({placeholders})",
         list(sophos_object_ids),
@@ -1366,6 +1372,12 @@ def delete_sophos_object_by_name(db_path, sophos_name, sophos_type):
     all references across multiple rules that shared it.
     """
     conn = get_db(db_path)
+    # Detach members first: their parent_sophos_id references these rows
+    conn.execute(
+        "UPDATE sophos_objects SET parent_sophos_id = NULL WHERE parent_sophos_id IN "
+        "(SELECT id FROM sophos_objects WHERE sophos_name = ? AND sophos_type = ?)",
+        (sophos_name, sophos_type),
+    )
     cur = conn.execute(
         "DELETE FROM sophos_objects WHERE sophos_name = ? AND sophos_type = ?",
         (sophos_name, sophos_type),

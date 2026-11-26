@@ -527,9 +527,10 @@ def _verify_object_exists(client, xml_tag, name):
     Returns True if the object still exists, False if it's gone.
     """
     try:
-        resp = client.get(xml_tag=xml_tag, name=name)
+        resp = client.get_tag_with_filter(xml_tag=xml_tag, key="Name", value=name,
+                                          operator="=")
         # If we get a response with data, the object still exists
-        return bool(resp and "Response" in resp)
+        return bool(resp and resp.get("Response", {}).get(xml_tag))
     except (SophosFirewallZeroRecords, SophosFirewallAPIError):
         return False
     except Exception:
