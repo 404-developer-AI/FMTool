@@ -42,6 +42,52 @@
 </div>
 {% endif %}
 
+{% if public_ips %}
+<!-- Public IP mapping: NAT destination IPs -> Sophos interface/alias objects -->
+<div class="mapping-section" id="public-ip-section">
+    <div class="mapping-header" id="public-ip-toggle">
+        <h3>Public IP Mapping <span class="public-ip-summary" id="public-ip-summary"></span></h3>
+        <span class="toggle-icon" id="public-ip-toggle-icon">&#9660;</span>
+    </div>
+    <div class="mapping-content" id="public-ip-content">
+        <p class="mapping-desc">
+            Public IPs used as destination in these NAT rules. Map each one to a Sophos interface or
+            alias IP: the NAT rules and their linked firewall rules then use that object, so changing the
+            alias IP on Sophos later (e.g. at cutover) needs no rule changes.
+            Click <strong>Fetch from Sophos</strong> to load the choices.
+            <code>wanip</code> is mapped under Firewall Rules &rarr; Network Alias Mapping.
+        </p>
+        <table class="mapping-table" id="public-ip-table">
+            <thead>
+                <tr>
+                    <th>Public IP</th>
+                    <th>Virtual IP (pfSense)</th>
+                    <th>NAT rules</th>
+                    <th>Sophos object</th>
+                    <th>Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for p in public_ips %}
+                <tr class="public-ip-row" data-ip="{{ p.ip }}" data-saved="{{ p.sophos_object }}">
+                    <td>{{ p.ip }}</td>
+                    <td>{{ p.vip }}</td>
+                    <td>{{ p.count }}</td>
+                    <td>
+                        <select class="mapping-input public-ip-select" data-ip="{{ p.ip }}" {% if not configured %}disabled{% endif %}>
+                            <option value="">(not mapped)</option>
+                            {% if p.sophos_object %}<option value="{{ p.sophos_object }}" selected>{{ p.sophos_object }}</option>{% endif %}
+                        </select>
+                    </td>
+                    <td><span class="public-ip-status"></span></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
 {% if rules %}
 <div class="controls-bar">
     <label class="select-all-label">

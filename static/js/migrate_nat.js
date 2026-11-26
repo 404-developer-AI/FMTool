@@ -45,6 +45,7 @@
                 if (data.success) {
                     sophosInterfaces = data.interfaces;
                     populateOrigDestDropdown();
+                    populatePublicIpSelects();
                     showToast(`Loaded ${sophosInterfaces.length} interfaces from Sophos`, 'success');
                 } else {
                     showToast(data.message || 'Failed to fetch interfaces', 'error');
@@ -85,6 +86,119 @@
     function getSelectedOrigDest() {
         return origDestSelect ? origDestSelect.value : '';
     }
+
+    // --- Public IP mapping (NAT destination IP -> Sophos interface/alias) ---
+    const publicIpRows = document.querySelectorAll('.public-ip-row');
+    const publicIpSummary = document.getElementById('public-ip-summary');
+    const publicIpToggle = document.getElementById('public-ip-toggle');
+
+    if (publicIpToggle) {
+        publicIpToggle.addEventListener('click', function() {
+            const collapsed = document.getElementById('public-ip-section').classList.toggle('collapsed');
+            document.getElementById('public-ip-toggle-icon').textContent = collapsed ? '▶' : '▼';
+        });
+    }
+
+    function sophosRefsByIp() {
+        const refs = {};
+        for (const iface of sophosInterfaces) {
+            if (iface.ip) refs[iface.ip] = '#' + iface.name;
+            for (const alias of (iface.alias_ips || [])) {
+                if (alias.ip) refs[alias.ip] = '#' + alias.name;
+            }
+        }
+        return refs;
+    }
+
+    function updatePublicIpStatus() {
+        const auto = sophosRefsByIp();
+        let ok = 0;
+        publicIpRows.forEach(row => {
+            const status = row.querySelector('.public-ip-status');
+            const saved = row.dataset.saved;
+            if (saved) {
+                status.className = 'public-ip-status ip-map-mapped';
+                status.textContent = 'mapped';
+                ok++;
+            } else if (auto[row.dataset.ip]) {
+                status.className = 'public-ip-status ip-map-auto';
+                status.textContent = 'automatic: ' + auto[row.dataset.ip];
+                ok++;
+            } else {
+                status.className = 'public-ip-status ip-map-unmapped';
+                status.textContent = sophosInterfaces.length ? 'not mapped'
+                    : 'not mapped (Fetch from Sophos to check)';
+            }
+        });
+        if (publicIpSummary) {
+            publicIpSummary.textContent = '— ' + ok + ' of ' + publicIpRows.length + ' mapped';
+            publicIpSummary.className = 'public-ip-summary ' +
+                (ok === publicIpRows.length ? 'ip-map-mapped' : 'ip-map-unmapped');
+        }
+    }
+
+    function populatePublicIpSelects() {
+        publicIpRows.forEach(row => {
+            const select = row.querySelector('.public-ip-select');
+            const saved = row.dataset.saved;
+            select.innerHTML = '<option value="">(not mapped)</option>';
+            let found = false;
+            for (const iface of sophosInterfaces) {
+                const zoneSuffix = iface.zone ? ' (' + iface.zone + ')' : '';
+                const entries = [];
+                if (iface.ip) entries.push({ref: '#' + iface.name, ip: iface.ip});
+                for (const alias of (iface.alias_ips || [])) {
+                    entries.push({ref: '#' + alias.name, ip: alias.ip});
+                }
+                for (const e of entries) {
+                    const opt = document.createElement('option');
+                    opt.value = e.ref;
+                    opt.textContent = e.ref + ' - ' + e.ip + zoneSuffix;
+                    if (e.ref === saved) { opt.selected = true; found = true; }
+                    select.appendChild(opt);
+                }
+            }
+            if (saved && !found) {
+                // Saved object no longer on Sophos (or not an interface) — keep it visible
+                const opt = document.createElement('option');
+                opt.value = saved;
+                opt.textContent = saved + ' (not found on Sophos)';
+                opt.selected = true;
+                select.appendChild(opt);
+            }
+        });
+        updatePublicIpStatus();
+    }
+
+    publicIpRows.forEach(row => {
+        const select = row.querySelector('.public-ip-select');
+        select.addEventListener('change', async function() {
+            const value = select.value;
+            select.disabled = true;
+            try {
+                const resp = await fetch('/migrate/nat-rules/public-ip-mappings', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({public_ip: row.dataset.ip, sophos_object: value}),
+                });
+                const data = await resp.json();
+                if (data.success) {
+                    row.dataset.saved = value;
+                    showToast(value ? row.dataset.ip + ' → ' + value
+                                    : 'Mapping for ' + row.dataset.ip + ' removed', 'success');
+                } else {
+                    showToast(data.message || 'Saving mapping failed', 'error');
+                    select.value = row.dataset.saved;
+                }
+            } catch (e) {
+                showToast('Network error saving mapping', 'error');
+                select.value = row.dataset.saved;
+            }
+            select.disabled = false;
+            updatePublicIpStatus();
+        });
+    });
+    updatePublicIpStatus();
 
     // --- Table filters & search ---
     if (!selectAll) return;

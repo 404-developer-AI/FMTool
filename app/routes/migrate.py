@@ -8,6 +8,7 @@ from app.models.database import (
     get_nat_rules_by_ids, get_nat_destination_lookup, update_migration_status,
     get_zone_mappings, save_zone_mapping, delete_zone_mapping,
     get_network_alias_mappings, save_network_alias_mapping, delete_network_alias_mapping,
+    get_public_ip_mappings, save_public_ip_mapping, delete_public_ip_mapping,
     insert_sophos_object, insert_sophos_objects_bulk,
     get_sophos_objects_for_items, delete_sophos_object_rows,
 )
@@ -27,6 +28,7 @@ from app.services.migration_engine import (
     plan_nat_migration, execute_nat_migration,
     planned_nat_to_dict, nat_result_to_dict,
     sanitize_sophos_name, analyze_required_services, build_service_list,
+    _is_ip_address,
 )
 from app.services.activity_logger import log_activity
 from app.services.rollback_engine import (
@@ -705,6 +707,7 @@ def plan_firewall_rules():
 
     zone_maps = {m["pfsense_interface"]: m["sophos_zone"] for m in get_zone_mappings(db_path)}
     network_maps = {m["pfsense_value"]: m["sophos_object"] for m in get_network_alias_mappings(db_path)}
+    public_ip_maps = get_public_ip_mappings(db_path)
 
     aliases = get_table_items(db_path, "aliases")
     migrated_alias_names = {a["name"] for a in aliases if a.get("migration_status") == "migrated"}
@@ -729,6 +732,7 @@ def plan_firewall_rules():
             dst_network_override=dst_network_override,
             nat_destination=nat_dest,
             sophos_ip_lookup=sophos_ip_lookup,
+            public_ip_mappings=public_ip_maps,
         )
         plans.append(planned_rule_to_dict(plan))
         if plan.action == "create":
@@ -761,6 +765,7 @@ def execute_firewall_rules():
     # Pre-fetch DB data while still in request context
     zone_maps = {m["pfsense_interface"]: m["sophos_zone"] for m in get_zone_mappings(db_path)}
     network_maps = {m["pfsense_value"]: m["sophos_object"] for m in get_network_alias_mappings(db_path)}
+    public_ip_maps = get_public_ip_mappings(db_path)
     aliases = get_table_items(db_path, "aliases")
     migrated_alias_names = {a["name"] for a in aliases if a.get("migration_status") == "migrated"}
     nat_lookup = get_nat_destination_lookup(db_path)
@@ -800,6 +805,7 @@ def execute_firewall_rules():
                     dst_network_override=dst_network_override,
                     nat_destination=nat_dest,
                     sophos_ip_lookup=sophos_ip_lookup,
+                    public_ip_mappings=public_ip_maps,
                 )
                 result = execute_fwrule_migration(client, plan)
                 update_migration_status(db_path, "firewall_rules", [rule["id"]], result.status)
@@ -1052,7 +1058,47 @@ def migrate_nat_rules():
         rules=rules,
         configured=configured,
         pf_interfaces=pf_interfaces,
+        public_ips=_nat_public_ips(db_path, rules),
     )
+
+
+def _nat_public_ips(db_path, rules):
+    """Public IPs used as destination in NAT rules, with rule count and mapping.
+
+    Only literal IP destinations are listed (e.g. virtual IPs); references
+    like 'wanip' go through the network alias mappings instead.
+    """
+    counts = {}
+    for rule in rules:
+        value = (rule.get("destination_value") or "").strip()
+        if rule.get("destination_type") == "address" and _is_ip_address(value):
+            counts[value] = counts.get(value, 0) + 1
+    mappings = get_public_ip_mappings(db_path)
+    vip_names = {v["subnet"]: v.get("descr") or "" for v in get_table_items(db_path, "virtual_ips")
+                 if v.get("subnet")}
+    return [
+        {"ip": ip, "count": n, "vip": vip_names.get(ip, ""), "sophos_object": mappings.get(ip, "")}
+        for ip, n in sorted(counts.items(), key=lambda kv: -kv[1])
+    ]
+
+
+@migrate_bp.route("/migrate/nat-rules/public-ip-mappings", methods=["POST"])
+def save_public_ip_mapping_route():
+    """Save, change or (with an empty sophos_object) remove a public IP mapping."""
+    data = request.get_json() or {}
+    public_ip = (data.get("public_ip") or "").strip()
+    sophos_object = (data.get("sophos_object") or "").strip()
+    if not _is_ip_address(public_ip):
+        return jsonify({"success": False, "message": "Invalid public IP"}), 400
+
+    db_path = current_app.config["DATABASE_PATH"]
+    if sophos_object:
+        save_public_ip_mapping(db_path, public_ip, sophos_object)
+    else:
+        delete_public_ip_mapping(db_path, public_ip)
+    log_activity(db_path, "public_ip_mapping", "nat_rules", public_ip,
+                 details={"sophos_object": sophos_object or None})
+    return jsonify({"success": True})
 
 
 @migrate_bp.route("/migrate/nat-rules/check-duplicates", methods=["POST"])
@@ -1132,6 +1178,7 @@ def plan_nat_rules():
     alias_address_lookup = {a["name"]: a.get("address", "") for a in aliases if a.get("address")}
 
     orig_dest_override = data.get("orig_dest") or None
+    public_ip_maps = get_public_ip_mappings(db_path)
 
     rules.sort(key=lambda r: r["id"])
 
@@ -1144,6 +1191,7 @@ def plan_nat_rules():
             sophos_ip_lookup, prev_rule_name=prev_name,
             alias_address_lookup=alias_address_lookup,
             orig_dest_override=orig_dest_override,
+            public_ip_mappings=public_ip_maps,
         )
         plans.append(planned_nat_to_dict(plan))
         if plan.action == "create":
@@ -1176,6 +1224,7 @@ def execute_nat_rules():
     aliases = get_table_items(db_path, "aliases")
     migrated_alias_names = {a["name"] for a in aliases if a.get("migration_status") == "migrated"}
     alias_address_lookup = {a["name"]: a.get("address", "") for a in aliases if a.get("address")}
+    public_ip_maps = get_public_ip_mappings(db_path)
     rules.sort(key=lambda r: r["id"])
 
     def generate():
@@ -1208,6 +1257,7 @@ def execute_nat_rules():
                     sophos_ip_lookup, prev_rule_name=prev_name,
                     alias_address_lookup=alias_address_lookup,
                     orig_dest_override=orig_dest_override,
+                    public_ip_mappings=public_ip_maps,
                 )
                 result = execute_nat_migration(client, plan)
                 update_migration_status(db_path, "nat_rules", [rule["id"]], result.status)

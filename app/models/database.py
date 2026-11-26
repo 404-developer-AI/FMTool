@@ -453,6 +453,12 @@ def init_db(db_path):
             sophos_object TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS public_ip_mappings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            public_ip TEXT NOT NULL UNIQUE,
+            sophos_object TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS activity_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT NOT NULL,
@@ -1266,6 +1272,40 @@ def delete_network_alias_mapping(db_path, mapping_id):
     """Delete a network alias mapping by ID. Returns number of rows deleted."""
     conn = get_db(db_path)
     cur = conn.execute("DELETE FROM network_alias_mappings WHERE id = ?", (mapping_id,))
+    conn.commit()
+    deleted = cur.rowcount
+    conn.close()
+    return deleted
+
+
+def get_public_ip_mappings(db_path):
+    """Get public IP mappings as dict {public_ip: sophos_object}.
+
+    Maps NAT destination (public) IPs to Sophos interface/alias objects,
+    used by NAT rules and their linked firewall rules.
+    """
+    conn = get_db(db_path)
+    rows = conn.execute("SELECT public_ip, sophos_object FROM public_ip_mappings").fetchall()
+    conn.close()
+    return {r["public_ip"]: r["sophos_object"] for r in rows}
+
+
+def save_public_ip_mapping(db_path, public_ip, sophos_object):
+    """Save or update a public IP mapping."""
+    conn = get_db(db_path)
+    conn.execute(
+        "INSERT INTO public_ip_mappings (public_ip, sophos_object) VALUES (?, ?) "
+        "ON CONFLICT(public_ip) DO UPDATE SET sophos_object=excluded.sophos_object",
+        (public_ip, sophos_object),
+    )
+    conn.commit()
+    conn.close()
+
+
+def delete_public_ip_mapping(db_path, public_ip):
+    """Delete the mapping for a public IP. Returns number of rows deleted."""
+    conn = get_db(db_path)
+    cur = conn.execute("DELETE FROM public_ip_mappings WHERE public_ip = ?", (public_ip,))
     conn.commit()
     deleted = cur.rowcount
     conn.close()

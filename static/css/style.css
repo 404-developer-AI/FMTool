@@ -2044,3 +2044,22 @@ a:hover {
     color: var(--color-warning, #e67e22);
     font-weight: 600;
 }
+
+/* Public IP mapping (NAT page) */
+.public-ip-summary {
+    font-size: 0.85rem;
+    font-weight: normal;
+    margin-left: 0.5rem;
+}
+.ip-map-mapped,
+.ip-map-auto {
+    color: var(--color-success, #27ae60);
+    font-weight: 600;
+}
+.ip-map-unmapped {
+    color: var(--color-warning, #f39c12);
+    font-weight: 600;
+}
+#public-ip-section.collapsed .mapping-content {
+    display: none;
+}

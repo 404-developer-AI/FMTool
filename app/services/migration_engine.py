@@ -786,7 +786,7 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
                           migrated_alias_names, existing_object_names,
                           prev_rule_name=None, dst_zone_override=None,
                           dst_network_override=None, nat_destination=None,
-                          sophos_ip_lookup=None):
+                          sophos_ip_lookup=None, public_ip_mappings=None):
     """Generate a migration plan for a single pfSense firewall rule.
 
     Args:
@@ -802,6 +802,8 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
         dst_network_override: optional Sophos object name for destination network (bulk override)
         nat_destination: optional NAT rule destination_value (public IP for port forwards)
         sophos_ip_lookup: optional dict {ip: "#InterfaceName"} for matching raw IPs to Sophos interfaces
+        public_ip_mappings: optional dict {public_ip: sophos_object} set on the
+            NAT page; used for the NAT destination of port-forward rules
 
     Returns:
         PlannedRule
@@ -860,6 +862,11 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
     if dst_network_override:
         dst_networks = [dst_network_override]
         dst_warnings = []
+    elif nat_destination and public_ip_mappings and nat_destination in public_ip_mappings:
+        dst_networks = [public_ip_mappings[nat_destination]]
+        dst_warnings = []
+        plan.warnings.append({"level": "green", "text":
+            f"NAT destination '{nat_destination}' → {dst_networks[0]} (public IP mapping)"})
     elif nat_destination:
         # NAT-linked rule: use NAT dest address (public IP) as dst_network
         dst_networks, dst_warnings = _resolve_network(
@@ -1266,7 +1273,8 @@ class NatRuleMigrationResult:
 def plan_nat_migration(rule_row, existing_nat_names, existing_services,
                        existing_object_names, migrated_alias_names,
                        sophos_ip_lookup, prev_rule_name=None,
-                       alias_address_lookup=None, orig_dest_override=None):
+                       alias_address_lookup=None, orig_dest_override=None,
+                       public_ip_mappings=None):
     """Generate a migration plan for a single pfSense NAT (port forward) rule.
 
     Args:
@@ -1279,6 +1287,7 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
         prev_rule_name: Sophos name of previously planned NAT rule (for ordering)
         alias_address_lookup: optional dict {alias_name: address_string} for resolving alias IPs
         orig_dest_override: optional Sophos interface reference (e.g. "#Port1:2") to override original destination
+        public_ip_mappings: optional dict {public_ip: sophos_object} from the NAT page mapping
 
     Returns:
         PlannedNatRule
@@ -1330,6 +1339,9 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
     if orig_dest_override:
         orig_dest_network = orig_dest_override
         plan.warnings.append({"level": "green", "text": f"Original destination overridden to '{orig_dest_override}'"})
+    elif dest_value and public_ip_mappings and dest_value in public_ip_mappings:
+        orig_dest_network = public_ip_mappings[dest_value]
+        plan.warnings.append({"level": "green", "text": f"Original destination '{dest_value}' → {orig_dest_network} (public IP mapping)"})
     elif dest_value and sophos_ip_lookup and dest_value in sophos_ip_lookup:
         orig_dest_network = sophos_ip_lookup[dest_value]
         plan.warnings.append({"level": "green", "text": f"Original destination '{dest_value}' → {orig_dest_network} (Sophos interface)"})
