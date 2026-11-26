@@ -1133,33 +1133,56 @@ def _resolve_service(protocol, dst_port, existing_services, migrated_alias_names
     return None
 
 
+def _rule_protocols(protocol):
+    """Sophos protocols a pfSense rule protocol needs ("tcp/udp" -> both)."""
+    proto = (protocol or "").upper()
+    if proto in ("TCP/UDP", "TCPORUDP"):
+        return {"TCP", "UDP"}
+    if proto == "UDP":
+        return {"UDP"}
+    return {"TCP"}
+
+
+def build_service_list(protocol, port=None, ports=None):
+    """Sophos service_list entries for a proposed service.
+
+    One entry per port and protocol, so "TCP/UDP" gets a TCP and a UDP entry.
+    """
+    protocols = sorted(_rule_protocols(protocol))
+    return [{"dst_port": p, "protocol": proto}
+            for p in (ports or [port]) for proto in protocols]
+
+
 def _match_sophos_service(protocol, port, existing_services):
     """Find an existing Sophos service matching protocol+port.
 
+    The service must cover every protocol the rule needs on that port
+    (a TCP-only service does not match a UDP or TCP/UDP rule). A service
+    with exactly the needed protocols is preferred over a broader one.
+
     Args:
-        protocol: e.g. "TCP", "UDP"
+        protocol: e.g. "TCP", "UDP", "TCP/UDP"
         port: e.g. "80", "443", "10001-20000"
 
     Returns:
         Service name string, or None
     """
-    # Normalize port format: pfSense uses ":" for ranges, Sophos uses ":"
+    # Normalize port format: pfSense uses "-" for ranges, Sophos uses ":"
     port_normalized = port.replace("-", ":")
+    needed = _rule_protocols(protocol)
 
+    broader = None
     for svc in existing_services:
+        covered = set()
         for detail in svc.get("details", []):
-            svc_proto = (detail.get("protocol") or "").upper()
             svc_port = (detail.get("dst_port") or "").replace("-", ":")
-
-            # Match protocol (TCP/UDP match TCPorUDP too)
-            proto_match = (
-                svc_proto == protocol or
-                svc_proto == "TCPORUDP" or
-                (svc_proto in ("TCP", "UDP") and protocol in ("TCP", "UDP", "TCPORUDP"))
-            )
-            if proto_match and svc_port == port_normalized:
-                return svc["name"]
-    return None
+            if svc_port == port_normalized:
+                covered |= _rule_protocols(detail.get("protocol"))
+        if covered == needed:
+            return svc["name"]
+        if broader is None and needed <= covered:
+            broader = svc["name"]
+    return broader
 
 
 def _propose_services(protocol, port_str):
@@ -1173,8 +1196,12 @@ def _propose_services(protocol, port_str):
         return []
 
     proto_upper = protocol.upper()
-    if proto_upper not in ("TCP", "UDP"):
+    if proto_upper == "TCPORUDP":
+        proto_upper = "TCP/UDP"
+    if proto_upper not in ("TCP", "UDP", "TCP/UDP"):
         proto_upper = "TCP"
+    # Names: "TCP/UDP" becomes "TCPUDP" via sanitize_sophos_name. Creating the
+    # service turns "TCP/UDP" into a TCP and a UDP entry (build_service_list).
 
     if "-" in port_str:
         # Port range → single service with ONE range entry (e.g. "9841:9843")

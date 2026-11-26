@@ -26,7 +26,7 @@ from app.services.migration_engine import (
     planned_rule_to_dict, rule_result_to_dict,
     plan_nat_migration, execute_nat_migration,
     planned_nat_to_dict, nat_result_to_dict,
-    sanitize_sophos_name, analyze_required_services,
+    sanitize_sophos_name, analyze_required_services, build_service_list,
 )
 from app.services.activity_logger import log_activity
 from app.services.rollback_engine import (
@@ -448,10 +448,7 @@ def create_services_from_tab():
                 continue
 
             try:
-                if ports:
-                    service_list = [{"dst_port": p, "protocol": protocol} for p in ports]
-                else:
-                    service_list = [{"dst_port": port, "protocol": protocol}]
+                service_list = build_service_list(protocol, port, ports)
 
                 _retry_on_rate_limit(
                     client.create_service,
@@ -979,10 +976,7 @@ def create_missing_services():
                 continue
 
             try:
-                if ports:
-                    service_list = [{"dst_port": p, "protocol": protocol} for p in ports]
-                else:
-                    service_list = [{"dst_port": port, "protocol": protocol}]
+                service_list = build_service_list(protocol, port, ports)
 
                 _retry_on_rate_limit(
                     client.create_service,
@@ -1329,10 +1323,7 @@ def create_nat_missing_services():
                 continue
 
             try:
-                if ports:
-                    service_list = [{"dst_port": p, "protocol": protocol} for p in ports]
-                else:
-                    service_list = [{"dst_port": port, "protocol": protocol}]
+                service_list = build_service_list(protocol, port, ports)
 
                 _retry_on_rate_limit(
                     client.create_service,
