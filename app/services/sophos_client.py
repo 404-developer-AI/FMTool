@@ -272,7 +272,7 @@ def get_existing_nat_rule_names(app_config):
 
 
 def get_interface_details(app_config):
-    """Fetch Sophos interface details including IPs and interface aliases.
+    """Fetch Sophos interface details (physical and LAG) including IPs and aliases.
 
     Interface aliases are a separate API object ('Alias' tag) linked by hardware name.
     Sophos firewall rules accept #InterfaceName and #AliasName as destination networks.
@@ -305,6 +305,21 @@ def get_interface_details(app_config):
         return []
 
     items = data if isinstance(data, list) else [data]
+
+    # LAG interfaces are a separate API object ('LAG' tag) and keep their
+    # IP in IPv4Address instead of IPAddress
+    try:
+        lag_resp = _retry_on_rate_limit(client.get_tag, "LAG")
+        lag_data = lag_resp.get("Response", {}).get("LAG", [])
+        if isinstance(lag_data, dict):
+            lag_data = [lag_data]
+        for lag in lag_data:
+            if isinstance(lag, dict):
+                items.append({**lag, "IPAddress": lag.get("IPAddress") or lag.get("IPv4Address")})
+    except SophosFirewallZeroRecords:
+        pass
+    except (SophosFirewallAPIError, Exception) as e:
+        logger.warning("Failed to fetch LAG interfaces: %s", e)
 
     # Fetch interface aliases (separate 'Alias' API tag)
     alias_by_hardware = {}
