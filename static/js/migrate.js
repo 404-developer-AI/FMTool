@@ -142,6 +142,9 @@
                 if (col === 'status') {
                     va = a.dataset.status;
                     vb = b.dataset.status;
+                } else if (col === 'usage') {
+                    const cmpNum = parseInt(a.dataset.usage) - parseInt(b.dataset.usage);
+                    return asc ? cmpNum : -cmpNum;
                 } else {
                     const colIdx = getColIndex(col);
                     va = a.children[colIdx]?.textContent?.trim() || '';

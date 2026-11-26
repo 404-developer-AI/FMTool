@@ -94,6 +94,7 @@
                 <th class="sortable" data-col="status">Status</th>
                 <th class="sortable" data-col="name">Name</th>
                 <th class="sortable" data-col="type">Type</th>
+                <th class="sortable" data-col="usage" title="Enabled firewall / NAT rules that use this alias (incl. via nested aliases)">Used in</th>
                 <th class="sortable" data-col="address">Address</th>
                 <th class="sortable" data-col="descr">Description</th>
                 <th></th>
@@ -106,13 +107,15 @@
                 data-name="{{ alias.name }}"
                 data-type="{{ alias.type or '' }}"
                 data-status="{{ alias.migration_status or 'pending' }}"
-                data-search="{{ alias.migration_status or 'pending' }} {{ alias.name }} {{ alias.type or '' }} {{ alias.address or '' }} {{ alias.descr or '' }}">
+                data-usage="{{ alias.usage.sort }}"
+                data-search="{{ alias.migration_status or 'pending' }} {{ alias.name }} {{ alias.type or '' }} {{ alias.usage.label }} {{ alias.address or '' }} {{ alias.descr or '' }}">
                 <td class="col-checkbox">
                     <input type="checkbox" class="alias-checkbox" value="{{ alias.id }}">
                 </td>
                 <td><span class="status-badge {{ alias.migration_status or 'pending' }}">{{ alias.migration_status or 'pending' }}</span></td>
                 <td>{{ alias.name }}</td>
                 <td>{{ alias.type or '' }}</td>
+                <td><span class="usage-badge usage-{{ alias.usage.state }}">{{ alias.usage.label }}</span></td>
                 <td class="cell-address">
                     {{ alias.address or '' }}
                     {% if alias.type in ('url', 'urltable') %}

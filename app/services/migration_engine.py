@@ -61,7 +61,7 @@ def sanitize_sophos_name(name):
 
 
 def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
-                         drop_invalid=False, port_usage=None):
+                         drop_invalid=False, usage=None):
     """Generate a migration plan for a single pfSense alias.
 
     Args:
@@ -70,8 +70,9 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
         fqdn_override: optional FQDN string for url/urltable aliases
         drop_invalid: migrate without unusable address entries instead of
             blocking the whole alias
-        port_usage: for port aliases, this alias's entry from
-            build_port_alias_usage(); decides TCP and/or UDP. None = unknown.
+        usage: this alias's entry from build_alias_usage(); used for
+            unused-alias warnings and, for port aliases, TCP and/or UDP.
+            None = unknown.
 
     Returns:
         MigrationPlan
@@ -135,13 +136,15 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
     elif alias_type == "network":
         _plan_network_alias(plan, sophos_name, addresses, descr, existing_names)
     elif alias_type == "port":
-        _plan_port_alias(plan, sophos_name, addresses, descr, existing_names, port_usage)
+        _plan_port_alias(plan, sophos_name, addresses, descr, existing_names, usage)
     else:
         plan.action = "skip"
         plan.reason = f"Unknown alias type: {alias_type}"
 
     if plan.action == "create":
         _mark_existing_members(plan, existing_names)
+    if plan.action in ("create", "manual"):
+        _add_usage_warnings(plan, usage)
 
     return plan
 
@@ -373,7 +376,7 @@ def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names, port_u
     """Plan migration for a port-type alias.
 
     pfSense port aliases carry no protocol; the rules using them do. The
-    protocols come from port_usage (see build_port_alias_usage).
+    protocols come from port_usage (see build_alias_usage).
     """
     protocols, proto_note = _port_alias_protocols(plan, port_usage)
 
@@ -462,43 +465,100 @@ def _port_alias_protocols(plan, usage):
     return protocols, f"{' + '.join(protocols)}, from {rule_count} rule(s)"
 
 
-def build_port_alias_usage(aliases, fw_rules, nat_rules):
-    """Find which protocols each port alias is used with in pfSense rules.
+# Rule columns that can reference an alias, per rule kind
+_ALIAS_REF_COLUMNS = {
+    "fw": ("source_value", "destination_value", "source_port", "destination_port"),
+    "nat": ("source_value", "destination_value", "source_port", "destination_port",
+            "target", "local_port"),
+}
 
-    Looks at the port fields of firewall and NAT rules, and follows nesting
-    (a port alias listed inside another port alias inherits its usage).
+
+def build_alias_usage(aliases, fw_rules, nat_rules):
+    """Find which firewall and NAT rules use each alias.
+
+    Follows nesting: an alias listed inside another alias inherits the usage
+    of that parent. For port aliases it also collects the rule protocols.
 
     Returns:
-        {alias_name: {"protocols": {"TCP", "UDP"}, "rules": {rule keys}}}
+        {alias_name: {
+            "rules": {(kind, rule_id)},        # all referencing rules
+            "active_rules": {(kind, rule_id)}, # enabled ones only
+            "protocols": {"TCP", "UDP"},       # from the rules' protocol
+        }}
     """
-    port_aliases = {a["name"]: a for a in aliases if a.get("type") == "port"}
-    usage = {name: {"protocols": set(), "rules": set()} for name in port_aliases}
+    by_name = {a["name"]: a for a in aliases}
+    usage = {name: {"rules": set(), "active_rules": set(), "protocols": set()}
+             for name in by_name}
 
-    def scan(rules, kind, columns):
+    def scan(rules, kind):
         for rule in rules:
+            key = (kind, rule.get("id"))
+            active = str(rule.get("disabled") or "0") in ("0", "", "False")
             protos = _PF_PORT_PROTOCOLS.get((rule.get("protocol") or "").lower(), set())
-            for col in columns:
+            for col in _ALIAS_REF_COLUMNS[kind]:
                 value = (rule.get(col) or "").strip()
                 if value in usage:
-                    usage[value]["protocols"] |= protos
-                    usage[value]["rules"].add((kind, rule.get("id")))
+                    entry = usage[value]
+                    entry["rules"].add(key)
+                    if active:
+                        entry["active_rules"].add(key)
+                    if col.endswith("_port"):
+                        entry["protocols"] |= protos
 
-    scan(fw_rules, "fw", ("source_port", "destination_port"))
-    scan(nat_rules, "nat", ("source_port", "destination_port", "local_port"))
+    scan(fw_rules, "fw")
+    scan(nat_rules, "nat")
 
-    # Propagate usage from a parent alias to the port aliases nested in it
+    # Propagate usage from a parent alias to the aliases nested in it
     changed = True
     while changed:
         changed = False
-        for parent_name, parent in port_aliases.items():
+        for parent_name, parent in by_name.items():
             for child in _parse_addresses(parent.get("address") or ""):
-                if child in usage and child != parent_name:
-                    before = (len(usage[child]["protocols"]), len(usage[child]["rules"]))
-                    usage[child]["protocols"] |= usage[parent_name]["protocols"]
-                    usage[child]["rules"] |= usage[parent_name]["rules"]
-                    if (len(usage[child]["protocols"]), len(usage[child]["rules"])) != before:
-                        changed = True
+                if child not in usage or child == parent_name:
+                    continue
+                for k in ("rules", "active_rules", "protocols"):
+                    before = len(usage[child][k])
+                    usage[child][k] |= usage[parent_name][k]
+                    changed |= len(usage[child][k]) != before
     return usage
+
+
+def alias_usage_summary(usage):
+    """Short display info for one alias's usage entry (for the aliases page)."""
+    if usage is None:
+        return {"label": "", "sort": -1, "state": "unknown"}
+    active = usage["active_rules"]
+    fw = sum(1 for kind, _ in active if kind == "fw")
+    nat = sum(1 for kind, _ in active if kind == "nat")
+    if not usage["rules"]:
+        return {"label": "unused", "sort": 0, "state": "unused"}
+    if not active:
+        return {"label": f"disabled only ({len(usage['rules'])})", "sort": 0,
+                "state": "disabled"}
+    parts = []
+    if fw:
+        parts.append(f"{fw} FW")
+    if nat:
+        parts.append(f"{nat} NAT")
+    return {"label": " · ".join(parts), "sort": fw + nat, "state": "used"}
+
+
+def _add_usage_warnings(plan, usage):
+    """Warn in the dry run when an alias is unused or only in disabled rules."""
+    if usage is None:
+        return
+    if not usage["rules"]:
+        # Port aliases already get this warning from _port_alias_protocols
+        if plan.alias_type != "port":
+            plan.warnings.append(
+                "Not used by any firewall or NAT rule in the pfSense config — "
+                "consider skipping this alias."
+            )
+    elif not usage["active_rules"]:
+        plan.warnings.append(
+            f"Only used by {len(usage['rules'])} disabled rule(s) — "
+            "consider skipping this alias."
+        )
 
 
 def execute_alias_migration(client, plan):

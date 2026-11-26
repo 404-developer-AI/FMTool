@@ -2033,3 +2033,14 @@ a:hover {
     margin-top: -0.3rem;
     margin-bottom: 1rem;
 }
+
+/* Alias usage ("Used in" column) */
+.usage-badge {
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+.usage-badge.usage-unused,
+.usage-badge.usage-disabled {
+    color: var(--color-warning, #e67e22);
+    font-weight: 600;
+}
