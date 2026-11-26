@@ -1214,6 +1214,28 @@ def get_nat_destination_lookup(db_path):
     return {r["associated_rule_id"]: r["destination_value"] for r in rows}
 
 
+def get_nat_rule_lookup(db_path):
+    """Build lookup: associated_rule_id -> linked NAT rule (protocol and ports).
+
+    Port-forward firewall rules in pfSense match after NAT (internal port);
+    on Sophos they must match the original public port of the NAT rule.
+
+    Returns:
+        dict: {associated_rule_id: {"protocol", "destination_port", "local_port"}}
+    """
+    conn = get_db(db_path)
+    rows = conn.execute(
+        "SELECT associated_rule_id, protocol, destination_port, local_port FROM nat_rules "
+        "WHERE associated_rule_id IS NOT NULL AND associated_rule_id != ''"
+    ).fetchall()
+    conn.close()
+    return {r["associated_rule_id"]: {
+        "protocol": r["protocol"] or "",
+        "destination_port": r["destination_port"] or "",
+        "local_port": r["local_port"] or "",
+    } for r in rows}
+
+
 def get_zone_mappings(db_path):
     """Get all zone mappings. Returns list of dicts."""
     conn = get_db(db_path)

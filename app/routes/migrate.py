@@ -5,7 +5,8 @@ import json
 from flask import Blueprint, Response, current_app, jsonify, render_template, request
 from app.models.database import (
     get_db, get_table_items, get_aliases_by_ids, get_firewall_rules_by_ids,
-    get_nat_rules_by_ids, get_nat_destination_lookup, update_migration_status,
+    get_nat_rules_by_ids, get_nat_destination_lookup, get_nat_rule_lookup,
+    update_migration_status,
     get_zone_mappings, save_zone_mapping, delete_zone_mapping,
     get_network_alias_mappings, save_network_alias_mapping, delete_network_alias_mapping,
     get_public_ip_mappings, save_public_ip_mapping, delete_public_ip_mapping,
@@ -716,6 +717,7 @@ def plan_firewall_rules():
     dst_network_override = data.get("dst_network") or None
 
     nat_lookup = get_nat_destination_lookup(db_path)
+    nat_rule_lookup = get_nat_rule_lookup(db_path)
 
     rules.sort(key=lambda r: r["id"])
 
@@ -733,6 +735,7 @@ def plan_firewall_rules():
             nat_destination=nat_dest,
             sophos_ip_lookup=sophos_ip_lookup,
             public_ip_mappings=public_ip_maps,
+            nat_rule=nat_rule_lookup.get(rule.get("associated_rule_id") or ""),
         )
         plans.append(planned_rule_to_dict(plan))
         if plan.action == "create":
@@ -769,6 +772,7 @@ def execute_firewall_rules():
     aliases = get_table_items(db_path, "aliases")
     migrated_alias_names = {a["name"] for a in aliases if a.get("migration_status") == "migrated"}
     nat_lookup = get_nat_destination_lookup(db_path)
+    nat_rule_lookup = get_nat_rule_lookup(db_path)
     rules.sort(key=lambda r: r["id"])
 
     def generate():
@@ -806,6 +810,7 @@ def execute_firewall_rules():
                     nat_destination=nat_dest,
                     sophos_ip_lookup=sophos_ip_lookup,
                     public_ip_mappings=public_ip_maps,
+                    nat_rule=nat_rule_lookup.get(rule.get("associated_rule_id") or ""),
                 )
                 result = execute_fwrule_migration(client, plan)
                 update_migration_status(db_path, "firewall_rules", [rule["id"]], result.status)

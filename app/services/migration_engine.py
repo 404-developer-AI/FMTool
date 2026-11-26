@@ -786,7 +786,8 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
                           migrated_alias_names, existing_object_names,
                           prev_rule_name=None, dst_zone_override=None,
                           dst_network_override=None, nat_destination=None,
-                          sophos_ip_lookup=None, public_ip_mappings=None):
+                          sophos_ip_lookup=None, public_ip_mappings=None,
+                          nat_rule=None):
     """Generate a migration plan for a single pfSense firewall rule.
 
     Args:
@@ -804,6 +805,9 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
         sophos_ip_lookup: optional dict {ip: "#InterfaceName"} for matching raw IPs to Sophos interfaces
         public_ip_mappings: optional dict {public_ip: sophos_object} set on the
             NAT page; used for the NAT destination of port-forward rules
+        nat_rule: optional linked NAT rule {"protocol", "destination_port",
+            "local_port"}; its public port becomes the service (see
+            fw_rule_service_spec)
 
     Returns:
         PlannedRule
@@ -898,9 +902,14 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
         )
     plan.warnings.extend(dst_warnings)
 
-    # Resolve service: dst_port should map to a Sophos service
-    protocol = rule_row.get("protocol") or ""
-    dst_port = rule_row.get("destination_port") or ""
+    # Resolve service: dst_port should map to a Sophos service.
+    # Port-forward rules use the NAT rule's public port (see fw_rule_service_spec).
+    protocol, dst_port = fw_rule_service_spec(rule_row, nat_rule)
+    pf_port = rule_row.get("destination_port") or ""
+    if nat_rule and dst_port and dst_port != pf_port:
+        plan.warnings.append({"level": "green", "text":
+            f"Service uses public port {dst_port} from the NAT rule "
+            f"(pfSense rule matches internal port {pf_port or 'any'} after NAT)"})
     missing_service_info = None
     service_list = _resolve_service(protocol, dst_port, existing_services, migrated_alias_names)
     if service_list is None:
@@ -1674,6 +1683,23 @@ def nat_result_to_dict(result):
 # --- Service dependency analysis ---
 
 
+def fw_rule_service_spec(rule_row, nat_rule=None):
+    """Protocol and port a Sophos firewall rule should use as its service.
+
+    pfSense evaluates port-forward firewall rules after NAT, so they carry the
+    internal (translated) port. Sophos evaluates the firewall rule against the
+    original destination — the public IP and public port — so for a rule
+    linked to a NAT rule, use the NAT rule's protocol and public port.
+
+    Returns:
+        (protocol, port)
+    """
+    if nat_rule and nat_rule.get("destination_port"):
+        protocol = nat_rule.get("protocol") or rule_row.get("protocol") or ""
+        return protocol, nat_rule["destination_port"]
+    return rule_row.get("protocol") or "", rule_row.get("destination_port") or ""
+
+
 def analyze_required_services(fw_rules, nat_rules, existing_services,
                               migrated_alias_names, created_service_names):
     """Analyze all FW and NAT rules to build a complete service dependency overview.
@@ -1695,10 +1721,12 @@ def analyze_required_services(fw_rules, nat_rules, existing_services,
     """
     # Collect all unique service requirements
     service_map = {}  # key: proposed service name → service info
+    nat_by_assoc = {r["associated_rule_id"]: r for r in nat_rules
+                    if r.get("associated_rule_id")}
 
     for rule in fw_rules:
-        protocol = rule.get("protocol", "")
-        dst_port = rule.get("destination_port", "")
+        protocol, dst_port = fw_rule_service_spec(
+            rule, nat_by_assoc.get(rule.get("associated_rule_id") or ""))
         if not protocol or not dst_port:
             continue
 
