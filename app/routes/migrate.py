@@ -20,7 +20,7 @@ from app.services.sophos_client import (
 )
 from app.services.sophos_cache import cache_invalidate
 from app.services.migration_engine import (
-    plan_alias_migration, execute_alias_migration,
+    plan_alias_migration, execute_alias_migration, build_port_alias_usage,
     plan_to_dict, result_to_dict,
     plan_fwrule_migration, execute_fwrule_migration,
     planned_rule_to_dict, rule_result_to_dict,
@@ -172,11 +172,13 @@ def plan_aliases():
     except Exception as e:
         return jsonify({"success": False, "message": f"Failed to fetch Sophos objects: {e}"}), 500
 
+    port_usage = _port_alias_usage(db_path)
     plans = []
     for alias in aliases:
         fqdn_override = fqdn_overrides.get(alias["name"])
         plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
-                                    drop_invalid=alias["id"] in drop_invalid_ids)
+                                    drop_invalid=alias["id"] in drop_invalid_ids,
+                                    port_usage=port_usage.get(alias["name"]))
         plans.append(plan_to_dict(plan))
 
     log_activity(db_path, "dry_run", "aliases", details={"count": len(plans)})
@@ -208,6 +210,7 @@ def execute_aliases():
             yield _sse_event({"type": "phase", "phase": "fetching", "message": "Fetching Sophos data..."})
             client = get_client(app_config)
             existing_names = get_existing_object_names(app_config)
+            port_usage = _port_alias_usage(db_path)
 
             total = len(aliases)
             migrated = 0
@@ -220,7 +223,8 @@ def execute_aliases():
 
                 fqdn_override = fqdn_overrides.get(alias["name"])
                 plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
-                                            drop_invalid=alias["id"] in drop_invalid_ids)
+                                            drop_invalid=alias["id"] in drop_invalid_ids,
+                                            port_usage=port_usage.get(alias["name"]))
                 result = execute_alias_migration(client, plan)
                 update_migration_status(db_path, "aliases", [alias["id"]], result.status)
 
@@ -256,6 +260,15 @@ def execute_aliases():
 
     return Response(generate(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _port_alias_usage(db_path):
+    """Protocols each port alias is used with in the imported pfSense rules."""
+    return build_port_alias_usage(
+        get_table_items(db_path, "aliases"),
+        get_table_items(db_path, "firewall_rules"),
+        get_table_items(db_path, "nat_rules"),
+    )
 
 
 def _track_alias_objects(db_path, alias_id, plan, result):

@@ -61,7 +61,7 @@ def sanitize_sophos_name(name):
 
 
 def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
-                         drop_invalid=False):
+                         drop_invalid=False, port_usage=None):
     """Generate a migration plan for a single pfSense alias.
 
     Args:
@@ -70,6 +70,8 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
         fqdn_override: optional FQDN string for url/urltable aliases
         drop_invalid: migrate without unusable address entries instead of
             blocking the whole alias
+        port_usage: for port aliases, this alias's entry from
+            build_port_alias_usage(); decides TCP and/or UDP. None = unknown.
 
     Returns:
         MigrationPlan
@@ -133,7 +135,7 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
     elif alias_type == "network":
         _plan_network_alias(plan, sophos_name, addresses, descr, existing_names)
     elif alias_type == "port":
-        _plan_port_alias(plan, sophos_name, addresses, descr, existing_names)
+        _plan_port_alias(plan, sophos_name, addresses, descr, existing_names, port_usage)
     else:
         plan.action = "skip"
         plan.reason = f"Unknown alias type: {alias_type}"
@@ -367,8 +369,17 @@ def _plan_network_alias(plan, sophos_name, addresses, descr, existing_names):
     plan.reason = f"Network group with {len(member_names)} members"
 
 
-def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names):
-    """Plan migration for a port-type alias."""
+def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names, port_usage=None):
+    """Plan migration for a port-type alias.
+
+    pfSense port aliases carry no protocol; the rules using them do. The
+    protocols come from port_usage (see build_port_alias_usage).
+    """
+    protocols, proto_note = _port_alias_protocols(plan, port_usage)
+
+    def service_list(port):
+        return [{"dst_port": port, "protocol": proto} for proto in protocols]
+
     if len(addresses) == 1:
         port = addresses[0]
         plan.objects.append(PlannedObject(
@@ -378,15 +389,12 @@ def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names):
             kwargs={
                 "name": sophos_name,
                 "service_type": "TCPorUDP",
-                "service_list": [{"dst_port": port, "protocol": "TCP"}],
+                "service_list": service_list(port),
             },
         ))
         _check_duplicate(plan, existing_names, "services", sophos_name)
-        plan.reason = "Single service"
-        plan.warnings.append(
-            "Port alias defaults to TCP protocol. If UDP is also needed, "
-            "create it manually on Sophos."
-        )
+        if plan.action == "create":
+            plan.reason = f"Single service ({proto_note})"
         return
 
     # Multiple ports — individual services + group
@@ -400,7 +408,7 @@ def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names):
             kwargs={
                 "name": member_name,
                 "service_type": "TCPorUDP",
-                "service_list": [{"dst_port": port, "protocol": "TCP"}],
+                "service_list": service_list(port),
             },
             is_member=True,
         ))
@@ -413,11 +421,84 @@ def _plan_port_alias(plan, sophos_name, addresses, descr, existing_names):
         kwargs={"name": sophos_name, "service_list": member_names, "description": descr},
     ))
     _check_duplicate(plan, existing_names, "service_groups", sophos_name)
-    plan.reason = f"Service group with {len(member_names)} members"
-    plan.warnings.append(
-        "Port aliases default to TCP protocol. If UDP is also needed, "
-        "create the services manually on Sophos."
-    )
+    if plan.action == "create":
+        plan.reason = f"Service group with {len(member_names)} members ({proto_note})"
+
+
+# pfSense rule protocol -> Sophos service protocols
+_PF_PORT_PROTOCOLS = {
+    "tcp": {"TCP"},
+    "udp": {"UDP"},
+    "tcp/udp": {"TCP", "UDP"},
+}
+
+
+def _port_alias_protocols(plan, usage):
+    """Pick the Sophos protocols for a port alias from its rule usage.
+
+    Returns (sorted list of protocols, short note for the plan reason).
+    Adds a warning when the protocol could not be derived.
+    """
+    if usage is None:
+        plan.warnings.append(
+            "Port aliases default to TCP protocol. If UDP is also needed, "
+            "create the services manually on Sophos."
+        )
+        return ["TCP"], "TCP, default"
+    rule_count = len(usage["rules"])
+    if rule_count == 0:
+        plan.warnings.append(
+            "Not used by any firewall or NAT rule in the pfSense config — "
+            "defaulting to TCP. Consider skipping this alias."
+        )
+        return ["TCP"], "TCP, default — unused"
+    if not usage["protocols"]:
+        plan.warnings.append(
+            f"Used by {rule_count} rule(s), but none of them specifies TCP or UDP — "
+            "defaulting to TCP. Check the rules on pfSense."
+        )
+        return ["TCP"], "TCP, default"
+    protocols = sorted(usage["protocols"])
+    return protocols, f"{' + '.join(protocols)}, from {rule_count} rule(s)"
+
+
+def build_port_alias_usage(aliases, fw_rules, nat_rules):
+    """Find which protocols each port alias is used with in pfSense rules.
+
+    Looks at the port fields of firewall and NAT rules, and follows nesting
+    (a port alias listed inside another port alias inherits its usage).
+
+    Returns:
+        {alias_name: {"protocols": {"TCP", "UDP"}, "rules": {rule keys}}}
+    """
+    port_aliases = {a["name"]: a for a in aliases if a.get("type") == "port"}
+    usage = {name: {"protocols": set(), "rules": set()} for name in port_aliases}
+
+    def scan(rules, kind, columns):
+        for rule in rules:
+            protos = _PF_PORT_PROTOCOLS.get((rule.get("protocol") or "").lower(), set())
+            for col in columns:
+                value = (rule.get(col) or "").strip()
+                if value in usage:
+                    usage[value]["protocols"] |= protos
+                    usage[value]["rules"].add((kind, rule.get("id")))
+
+    scan(fw_rules, "fw", ("source_port", "destination_port"))
+    scan(nat_rules, "nat", ("source_port", "destination_port", "local_port"))
+
+    # Propagate usage from a parent alias to the port aliases nested in it
+    changed = True
+    while changed:
+        changed = False
+        for parent_name, parent in port_aliases.items():
+            for child in _parse_addresses(parent.get("address") or ""):
+                if child in usage and child != parent_name:
+                    before = (len(usage[child]["protocols"]), len(usage[child]["rules"]))
+                    usage[child]["protocols"] |= usage[parent_name]["protocols"]
+                    usage[child]["rules"] |= usage[parent_name]["rules"]
+                    if (len(usage[child]["protocols"]), len(usage[child]["rules"])) != before:
+                        changed = True
+    return usage
 
 
 def execute_alias_migration(client, plan):
