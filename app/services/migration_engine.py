@@ -14,7 +14,7 @@ MAX_SOPHOS_NAME_LENGTH = 60
 
 @dataclass
 class PlannedObject:
-    sophos_type: str        # ip_host, ip_host_group, fqdn_host, service, service_group
+    sophos_type: str        # ip_host, ip_host_group, fqdn_host, fqdn_host_group, service, service_group
     sophos_name: str
     method: str             # SDK method name
     kwargs: dict
@@ -154,6 +154,7 @@ _EXISTING_CATEGORY = {
     "ip_host": "ip_hosts",
     "ip_host_group": "ip_host_groups",
     "fqdn_host": "fqdn_hosts",
+    "fqdn_host_group": "fqdn_host_groups",
     "service": "services",
     "service_group": "service_groups",
 }
@@ -258,7 +259,18 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
         plan.reason = "Single host object"
         return
 
-    # Multiple addresses — create individual objects + group
+    # Multiple addresses — create individual objects + group.
+    # Sophos keeps IP hosts and FQDN hosts in separate group types, so an
+    # alias mixing both cannot become one group (rules reference one name).
+    if ips and fqdns:
+        plan.action = "manual"
+        plan.reason = (
+            f"Mixes {len(ips)} IP address(es) and {len(fqdns)} FQDN(s). Sophos cannot "
+            "put IP hosts and FQDN hosts in one group — split the alias in pfSense "
+            "and re-import, or skip it."
+        )
+        return
+
     member_names = []
 
     for i, addr in enumerate(ips, 1):
@@ -295,6 +307,19 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
         member_names.append(member_name)
 
     # Create the group
+    if fqdns:
+        plan.objects.append(PlannedObject(
+            sophos_type="fqdn_host_group",
+            sophos_name=sophos_name,
+            method="create_fqdn_hostgroup",
+            kwargs={"name": sophos_name, "fqdn_host_list": member_names,
+                    "description": descr},
+        ))
+        _check_duplicate(plan, existing_names, "fqdn_host_groups", sophos_name)
+        if plan.action == "create":
+            plan.reason = f"FQDN host group with {len(member_names)} members"
+        return
+
     plan.objects.append(PlannedObject(
         sophos_type="ip_host_group",
         sophos_name=sophos_name,
@@ -302,7 +327,8 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
         kwargs={"name": sophos_name, "host_list": member_names, "description": descr},
     ))
     _check_duplicate(plan, existing_names, "ip_host_groups", sophos_name)
-    plan.reason = f"Host group with {len(member_names)} members"
+    if plan.action == "create":
+        plan.reason = f"Host group with {len(member_names)} members"
 
 
 def _plan_network_alias(plan, sophos_name, addresses, descr, existing_names):

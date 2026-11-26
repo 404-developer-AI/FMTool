@@ -201,6 +201,7 @@ def get_existing_object_names(app_config):
         ("ip_hosts", "get_ip_host", "IPHost"),
         ("ip_host_groups", "get_ip_hostgroup", "IPHostGroup"),
         ("fqdn_hosts", "get_fqdn_host", "FQDNHost"),
+        ("fqdn_host_groups", "get_fqdn_hostgroup", "FQDNHostGroup"),
         ("services", "get_service", "Services"),
         ("service_groups", "get_service_group", "ServiceGroup"),
     ]

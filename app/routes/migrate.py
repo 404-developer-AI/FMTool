@@ -40,6 +40,7 @@ SOPHOS_TYPE_MAP = {
     "ip_host": "IPHost",
     "ip_host_group": "IPHostGroup",
     "fqdn_host": "FQDNHost",
+    "fqdn_host_group": "FQDNHostGroup",
     "service": "Service",
     "service_group": "ServiceGroup",
 }

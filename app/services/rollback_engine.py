@@ -10,6 +10,7 @@ _TYPE_ORDER = {
     "FirewallRule": 0,
     "NATRule": 0,
     "IPHostGroup": 1,
+    "FQDNHostGroup": 1,
     "ServiceGroup": 1,
     "IPHost": 2,
     "FQDNHost": 2,
