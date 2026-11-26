@@ -28,6 +28,8 @@
 
     const rows = document.querySelectorAll('.migrate-row');
     let lastDryrunIds = [];
+    // Aliases the user chose to migrate without their invalid address entries
+    const dropInvalidIds = new Set();
 
     // --- Populate filter dropdowns ---
     function populateFilters() {
@@ -162,12 +164,16 @@
     }
 
     // --- Dry Run ---
-    btnDryrun.addEventListener('click', async function() {
+    btnDryrun.addEventListener('click', function() {
         const ids = getSelectedIds();
         if (ids.length === 0) {
             showToast('Select at least one alias', 'warning');
             return;
         }
+        runDryRun(ids);
+    });
+
+    async function runDryRun(ids) {
         btnDryrun.disabled = true;
         btnDryrun.textContent = 'Planning...';
         dryrunPanel.style.display = 'none';
@@ -176,7 +182,8 @@
             const resp = await fetch('/migrate/aliases/plan', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({alias_ids: ids, fqdn_overrides: getFqdnOverrides()}),
+                body: JSON.stringify({alias_ids: ids, fqdn_overrides: getFqdnOverrides(),
+                                      drop_invalid_ids: Array.from(dropInvalidIds)}),
             });
             const data = await resp.json();
             if (data.success) {
@@ -193,7 +200,7 @@
 
         btnDryrun.disabled = false;
         btnDryrun.textContent = 'Dry Run';
-    });
+    }
 
     function getDryrunSeverity(plan) {
         if (plan.action === 'skip' || plan.action === 'manual') return 'red';
@@ -217,6 +224,9 @@
             html += `<span class="dryrun-type">${escapeHtml(plan.alias_type)}</span>`;
             html += `<span class="dryrun-action">${escapeHtml(plan.action)}</span>`;
             html += `<span class="dryrun-reason-short">${escapeHtml(plan.reason)}</span>`;
+            if (plan.action === 'manual' && plan.invalid_entries && plan.invalid_entries.length > 0) {
+                html += `<button class="btn btn-small btn-dryrun-drop-invalid" data-id="${plan.alias_id}" title="Migrate this alias without its invalid address entries">Migrate without invalid</button>`;
+            }
             html += `<button class="btn btn-small btn-warning btn-dryrun-skip" data-id="${plan.alias_id}" title="Skip this alias">Skip</button>`;
             html += `</div>`;
             html += `<div class="dryrun-details">`;
@@ -252,10 +262,19 @@
     // Delegated click handlers on dryrun-results (registered once)
     dryrunResults.addEventListener('click', function(e) {
         const toggle = e.target.closest('.dryrun-toggle');
-        if (toggle && !e.target.closest('.btn-dryrun-skip')) {
+        if (toggle && !e.target.closest('.btn-dryrun-skip') && !e.target.closest('.btn-dryrun-drop-invalid')) {
             const item = toggle.closest('.dryrun-item');
             if (item) item.classList.toggle('dryrun-collapsed');
         }
+    });
+
+    // "Migrate without invalid" button per item (registered once): re-plan with the option on
+    dryrunResults.addEventListener('click', function(e) {
+        const btn = e.target.closest('.btn-dryrun-drop-invalid');
+        if (!btn) return;
+        e.stopPropagation();
+        dropInvalidIds.add(parseInt(btn.dataset.id));
+        runDryRun(lastDryrunIds);
     });
 
     // Skip button per item (registered once)
@@ -339,7 +358,8 @@
             const resp = await fetch('/migrate/aliases/execute', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({alias_ids: ids, fqdn_overrides: getFqdnOverrides()}),
+                body: JSON.stringify({alias_ids: ids, fqdn_overrides: getFqdnOverrides(),
+                                      drop_invalid_ids: Array.from(dropInvalidIds)}),
             });
 
             const reader = resp.body.getReader();

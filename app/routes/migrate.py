@@ -156,6 +156,7 @@ def plan_aliases():
     db_path = current_app.config["DATABASE_PATH"]
     alias_ids = data["alias_ids"]
     fqdn_overrides = data.get("fqdn_overrides", {})
+    drop_invalid_ids = {int(i) for i in data.get("drop_invalid_ids", [])}
 
     aliases = get_aliases_by_ids(db_path, alias_ids)
     if not aliases:
@@ -174,7 +175,8 @@ def plan_aliases():
     plans = []
     for alias in aliases:
         fqdn_override = fqdn_overrides.get(alias["name"])
-        plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override)
+        plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
+                                    drop_invalid=alias["id"] in drop_invalid_ids)
         plans.append(plan_to_dict(plan))
 
     log_activity(db_path, "dry_run", "aliases", details={"count": len(plans)})
@@ -192,6 +194,7 @@ def execute_aliases():
     app_config = dict(current_app.config)
     alias_ids = data["alias_ids"]
     fqdn_overrides = data.get("fqdn_overrides", {})
+    drop_invalid_ids = {int(i) for i in data.get("drop_invalid_ids", [])}
 
     aliases = get_aliases_by_ids(db_path, alias_ids)
     if not aliases:
@@ -216,12 +219,16 @@ def execute_aliases():
                                   "status": "migrating"})
 
                 fqdn_override = fqdn_overrides.get(alias["name"])
-                plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override)
+                plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
+                                            drop_invalid=alias["id"] in drop_invalid_ids)
                 result = execute_alias_migration(client, plan)
                 update_migration_status(db_path, "aliases", [alias["id"]], result.status)
 
+                details = result_to_dict(result)
+                if plan.drop_invalid and plan.invalid_entries:
+                    details["dropped_invalid_entries"] = plan.invalid_entries
                 log_activity(db_path, "migrate", "aliases", alias["name"], alias["id"],
-                             json.dumps(result_to_dict(result)),
+                             json.dumps(details),
                              "success" if result.success else "fail",
                              result.error if hasattr(result, "error") else None)
 

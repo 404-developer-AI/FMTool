@@ -31,6 +31,8 @@ class MigrationPlan:
     reason: str
     objects: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    invalid_entries: list = field(default_factory=list)  # unusable address entries
+    drop_invalid: bool = False  # user chose to migrate without invalid entries
 
 
 @dataclass
@@ -58,13 +60,16 @@ def sanitize_sophos_name(name):
     return name[:MAX_SOPHOS_NAME_LENGTH]
 
 
-def plan_alias_migration(alias_row, existing_names, fqdn_override=None):
+def plan_alias_migration(alias_row, existing_names, fqdn_override=None,
+                         drop_invalid=False):
     """Generate a migration plan for a single pfSense alias.
 
     Args:
         alias_row: dict from aliases table
         existing_names: dict of sets from get_existing_object_names()
         fqdn_override: optional FQDN string for url/urltable aliases
+        drop_invalid: migrate without unusable address entries instead of
+            blocking the whole alias
 
     Returns:
         MigrationPlan
@@ -81,6 +86,7 @@ def plan_alias_migration(alias_row, existing_names, fqdn_override=None):
         alias_type=alias_type,
         action="create",
         reason="",
+        drop_invalid=drop_invalid,
     )
 
     sophos_name = sanitize_sophos_name(alias_name)
@@ -198,8 +204,7 @@ def _plan_host_alias(plan, sophos_name, addresses, descr, existing_names):
         else:
             nested.append(addr)
 
-    if invalid:
-        _mark_invalid(plan, invalid)
+    if invalid and _mark_invalid(plan, invalid):
         return
 
     if nested:
@@ -319,8 +324,7 @@ def _plan_network_alias(plan, sophos_name, addresses, descr, existing_names):
         seen.add(normalized)
         networks.append((ip, mask))
 
-    if invalid:
-        _mark_invalid(plan, invalid)
+    if invalid and _mark_invalid(plan, invalid):
         return
 
     if not networks:
@@ -478,6 +482,8 @@ def plan_to_dict(plan):
         "action": plan.action,
         "reason": plan.reason,
         "warnings": plan.warnings,
+        "invalid_entries": plan.invalid_entries,
+        "drop_invalid": plan.drop_invalid,
         "objects": [
             {
                 "sophos_type": obj.sophos_type,
@@ -550,12 +556,26 @@ def _parse_network(value):
 
 
 def _mark_invalid(plan, invalid):
-    """Block an alias whose address list contains unusable entries."""
+    """Handle unusable address entries.
+
+    Blocks the alias (action "manual") unless the user chose to drop the
+    invalid entries. Returns True when the alias is blocked.
+    """
+    plan.invalid_entries = list(invalid)
+    if plan.drop_invalid:
+        plan.warnings.append(
+            f"NOT migrated — invalid or unsupported address(es) dropped: "
+            f"{', '.join(invalid)}. Traffic to/from these addresses will not "
+            "match this object on Sophos; add them manually if needed."
+        )
+        return False
     plan.action = "manual"
     plan.reason = (
         f"Invalid or unsupported address(es): {', '.join(invalid)}. "
-        "Correct them in the pfSense config and re-import, or skip this alias."
+        "Correct them in the pfSense config and re-import, migrate without "
+        "them, or skip this alias."
     )
+    return True
 
 
 def _cidr_to_mask(bits):
