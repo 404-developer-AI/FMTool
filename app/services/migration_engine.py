@@ -1488,9 +1488,15 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
         plan.warnings.append({"level": "orange", "text": "No destination port — original service will be empty"})
 
     # --- Translated Service (local port / PAT) ---
-    local_port = rule_row.get("local_port") or ""
+    # A public range maps onto an internal range of the same size
+    pf_local_port = rule_row.get("local_port") or ""
+    local_port = nat_translated_port(dst_port, pf_local_port)
     translated_service = "Original"
     missing_service_trans = None
+    if local_port and local_port != pf_local_port:
+        plan.warnings.append({"level": "green", "text":
+            f"Translated port range {local_port} (pfSense local port {pf_local_port} "
+            f"is the start of the range for public ports {dst_port})"})
 
     if local_port and local_port != dst_port:
         # Different port = PAT, need a separate service
@@ -1700,6 +1706,32 @@ def fw_rule_service_spec(rule_row, nat_rule=None):
     return rule_row.get("protocol") or "", rule_row.get("destination_port") or ""
 
 
+def nat_translated_port(dst_port, local_port):
+    """Translated (internal) port spec of a pfSense port forward.
+
+    pfSense stores only the first internal port ("local port") and maps a
+    public range onto a range of the same size: 9506-9507 -> 34621 means
+    9506->34621 and 9507->34622. Sophos needs that full range as the
+    translated service, otherwise every public port lands on the first one.
+
+    Returns the internal port spec, e.g. "34621-34622", or the local port
+    unchanged when there is no range to extend.
+    """
+    local_port = (local_port or "").strip()
+    dst_port = (dst_port or "").strip()
+    if not local_port:
+        return ""
+    if "-" in dst_port and "-" not in local_port:
+        try:
+            start, end = (int(p) for p in dst_port.split("-", 1))
+            first = int(local_port)
+        except ValueError:
+            return local_port
+        if end > start:
+            return f"{first}-{first + end - start}"
+    return local_port
+
+
 def analyze_required_services(fw_rules, nat_rules, existing_services,
                               migrated_alias_names, created_service_names):
     """Analyze all FW and NAT rules to build a complete service dependency overview.
@@ -1779,6 +1811,8 @@ def analyze_required_services(fw_rules, nat_rules, existing_services,
         protocol = rule.get("protocol", "")
         for port_field in ("destination_port", "local_port"):
             dst_port = rule.get(port_field, "")
+            if port_field == "local_port":
+                dst_port = nat_translated_port(rule.get("destination_port", ""), dst_port)
             if not protocol or not dst_port:
                 continue
 
