@@ -808,6 +808,11 @@ def _upsert_list(cur, table, unique_cols, data_cols, items, import_id):
     # Build ON CONFLICT update clause (update data_cols + import_id, NOT migration_status)
     update_cols = ["import_id"] + data_cols
     update_set = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
+    # An item flagged 'removed' that is back in this backup is migrated again
+    table_cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})")}
+    if "migration_status" in table_cols:
+        update_set += (", migration_status = CASE WHEN migration_status = 'removed' "
+                       "THEN 'migrated' ELSE migration_status END")
     conflict_cols = ", ".join(unique_cols)
 
     sql = (
@@ -821,6 +826,54 @@ def _upsert_list(cur, table, unique_cols, data_cols, items, import_id):
         cur.execute(sql, values)
         count += 1
     return count
+
+
+# Tables filled per item by store_import (via _upsert_list)
+UPSERT_TABLES = [
+    "interfaces", "firewall_rules", "nat_rules", "nat_onetoone", "nat_separators",
+    "filter_separators", "aliases", "virtual_ips", "gateways", "static_routes",
+    "dhcp_config", "dns_host_overrides", "ipsec_phase1", "ipsec_phase2",
+    "openvpn_servers", "openvpn_csc", "certificates", "certificate_authorities",
+    "users", "groups", "packages",
+]
+
+# Status for items that were migrated but no longer exist in the latest pfSense
+# backup: kept so their Sophos objects can still be rolled back.
+REMOVED_STATUS = "removed"
+
+
+def _handle_removed_items(cur, import_id):
+    """Clean up items that are missing from the backup just imported.
+
+    The upsert keeps rows from earlier imports, so items deleted in pfSense
+    would otherwise linger and be offered for migration. For each table:
+    - not migrated (pending/skipped/no status): delete the row
+    - migrated or failed (may have objects on Sophos): keep it, with status
+      'removed', so it can still be rolled back
+    Returns {table: (deleted, flagged)} for tables where something changed.
+    """
+    changes = {}
+    for table in UPSERT_TABLES:
+        cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})")}
+        if "import_id" not in cols:
+            continue
+        stale = "import_id IS NOT ?"  # also matches NULL
+        if "migration_status" in cols:
+            deleted = cur.execute(
+                f"DELETE FROM {table} WHERE {stale} AND (migration_status IS NULL "
+                "OR migration_status IN ('pending', 'skipped', ''))",
+                (import_id,)).rowcount
+            flagged = cur.execute(
+                f"UPDATE {table} SET migration_status = ? WHERE {stale} "
+                "AND migration_status != ?",
+                (REMOVED_STATUS, import_id, REMOVED_STATUS)).rowcount
+        else:
+            deleted = cur.execute(f"DELETE FROM {table} WHERE {stale}",
+                                  (import_id,)).rowcount
+            flagged = 0
+        if deleted or flagged:
+            changes[table] = (deleted, flagged)
+    return changes
 
 
 def store_import(db_path, filename, file_hash, parsed_data):
@@ -1033,6 +1086,9 @@ def store_import(db_path, filename, file_hash, parsed_data):
         ["name", "version", "descr", "raw_xml"],
         parsed_data["packages"], import_id)
 
+    # Items no longer in this backup were removed in pfSense
+    _handle_removed_items(cur, import_id)
+
     # Update total item count
     cur.execute("UPDATE imports SET item_count = ? WHERE id = ?", (total, import_id))
 
@@ -1127,12 +1183,15 @@ def get_import_summary_with_status(db_path):
 VALID_STATUSES = ("pending", "migrated", "skipped", "failed")
 
 
-def update_migration_status(db_path, table_name, item_ids, status):
+def update_migration_status(db_path, table_name, item_ids, status,
+                            delete_removed=False):
     """Update migration_status for specific items in a table.
 
     Validates table_name against DETAIL_TABLES (has_status=True) and status
     against VALID_STATUSES to prevent SQL injection and invalid data.
-    Returns number of rows updated.
+    Items with status 'removed' (no longer in pfSense) are never changed; with
+    delete_removed=True (after a successful rollback) they are deleted instead.
+    Returns number of rows updated (or deleted).
     """
     config = DETAIL_TABLES.get(table_name)
     if not config or not config.get("has_status"):
@@ -1144,12 +1203,19 @@ def update_migration_status(db_path, table_name, item_ids, status):
 
     conn = get_db(db_path)
     placeholders = ", ".join("?" for _ in item_ids)
+    deleted = 0
+    if delete_removed:
+        deleted = conn.execute(
+            f"DELETE FROM {table_name} WHERE migration_status = ? AND id IN ({placeholders})",
+            [REMOVED_STATUS] + list(item_ids),
+        ).rowcount
     cur = conn.execute(
-        f"UPDATE {table_name} SET migration_status = ? WHERE id IN ({placeholders})",
-        [status] + list(item_ids),
+        f"UPDATE {table_name} SET migration_status = ? WHERE id IN ({placeholders}) "
+        "AND migration_status IS NOT ?",
+        [status] + list(item_ids) + [REMOVED_STATUS],
     )
     conn.commit()
-    updated = cur.rowcount
+    updated = cur.rowcount + deleted
     conn.close()
     return updated
 

@@ -2063,3 +2063,10 @@ a:hover {
 #public-ip-section.collapsed .mapping-content {
     display: none;
 }
+
+/* Item no longer in the latest pfSense backup (kept for rollback) */
+.status-badge.removed {
+    background: rgba(231, 76, 60, 0.15);
+    color: var(--color-danger, #e74c3c);
+    text-decoration: line-through;
+}

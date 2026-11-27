@@ -10,6 +10,7 @@ from app.models.database import (
     get_zone_mappings, save_zone_mapping, delete_zone_mapping,
     get_network_alias_mappings, save_network_alias_mapping, delete_network_alias_mapping,
     get_public_ip_mappings, save_public_ip_mapping, delete_public_ip_mapping,
+    REMOVED_STATUS,
     insert_sophos_object, insert_sophos_objects_bulk,
     get_sophos_objects_for_items, delete_sophos_object_rows,
 )
@@ -186,7 +187,7 @@ def plan_aliases():
         plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
                                     drop_invalid=alias["id"] in drop_invalid_ids,
                                     usage=alias_usage.get(alias["name"]))
-        plans.append(plan_to_dict(plan))
+        plans.append(_mark_removed(plan_to_dict(plan), alias))
 
     log_activity(db_path, "dry_run", "aliases", details={"count": len(plans)})
     return jsonify({"success": True, "plans": plans})
@@ -205,7 +206,7 @@ def execute_aliases():
     fqdn_overrides = data.get("fqdn_overrides", {})
     drop_invalid_ids = {int(i) for i in data.get("drop_invalid_ids", [])}
 
-    aliases = get_aliases_by_ids(db_path, alias_ids)
+    aliases = _without_removed(get_aliases_by_ids(db_path, alias_ids))
     if not aliases:
         return jsonify({"success": False, "message": "No aliases found"}), 404
 
@@ -276,6 +277,19 @@ def _alias_usage(db_path, aliases=None):
         get_table_items(db_path, "firewall_rules"),
         get_table_items(db_path, "nat_rules"),
     )
+
+
+def _without_removed(items):
+    """Leave out items removed in pfSense: they must not be migrated."""
+    return [i for i in items if i.get("migration_status") != REMOVED_STATUS]
+
+
+def _mark_removed(plan_dict, item):
+    """Show an item removed in pfSense as 'skip' in the dry run."""
+    if item.get("migration_status") == REMOVED_STATUS:
+        plan_dict["action"] = "skip"
+        plan_dict["reason"] = "Removed in pfSense (not in the latest backup) — not migrated. Roll it back on Sophos if it was migrated."
+    return plan_dict
 
 
 def _track_alias_objects(db_path, alias_id, plan, result):
@@ -737,7 +751,7 @@ def plan_firewall_rules():
             public_ip_mappings=public_ip_maps,
             nat_rule=nat_rule_lookup.get(rule.get("associated_rule_id") or ""),
         )
-        plans.append(planned_rule_to_dict(plan))
+        plans.append(_mark_removed(planned_rule_to_dict(plan), rule))
         if plan.action == "create":
             prev_name = plan.rule_name
 
@@ -758,7 +772,7 @@ def execute_firewall_rules():
     dst_zone_override = data.get("dst_zone") or None
     dst_network_override = data.get("dst_network") or None
 
-    rules = get_firewall_rules_by_ids(db_path, rule_ids)
+    rules = _without_removed(get_firewall_rules_by_ids(db_path, rule_ids))
     if not rules:
         return jsonify({"success": False, "message": "No rules found"}), 404
 
@@ -1198,7 +1212,7 @@ def plan_nat_rules():
             orig_dest_override=orig_dest_override,
             public_ip_mappings=public_ip_maps,
         )
-        plans.append(planned_nat_to_dict(plan))
+        plans.append(_mark_removed(planned_nat_to_dict(plan), rule))
         if plan.action == "create":
             prev_name = plan.rule_name
 
@@ -1218,7 +1232,7 @@ def execute_nat_rules():
     rule_ids = data["rule_ids"]
     orig_dest_override = data.get("orig_dest") or None
 
-    rules = get_nat_rules_by_ids(db_path, rule_ids)
+    rules = _without_removed(get_nat_rules_by_ids(db_path, rule_ids))
     if not rules:
         return jsonify({"success": False, "message": "No rules found"}), 404
 
@@ -1606,7 +1620,8 @@ def rollback_execute_route(category):
                 primary_deleted = primary_names.issubset(set(obj_deleted))
 
                 if primary_deleted:
-                    update_migration_status(db_path, source_table, [source_id], "pending")
+                    update_migration_status(db_path, source_table, [source_id], "pending",
+                                            delete_removed=True)
                     deleted_count += 1
                     status = "deleted"
                 else:
