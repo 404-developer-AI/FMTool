@@ -930,6 +930,11 @@
                         progressBar.style.width = pct + '%';
                         progressInfo.textContent = `Migrating ${event.index + 1} of ${event.total}...`;
                         updateRowStatus(event.item_id, event.status);
+                        // Reason of a failed or refused item (at most a few toasts at once)
+                        if (event.success === false && event.error &&
+                                document.querySelectorAll(".toast").length < 3) {
+                            showToast(`${event.item_name}: ${event.error}`, 'error', 10000);
+                        }
                     } else if (event.type === 'done') {
                         progressBar.style.width = '100%';
                         progressInfo.textContent = `Done: ${event.migrated} migrated, ${event.failed} failed`;

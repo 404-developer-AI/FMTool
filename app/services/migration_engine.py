@@ -206,6 +206,9 @@ def plan_alias_update(plan, existing_names, tracked_objects, changes=None):
     tracked_primary = next((t for t in tracked_objects if not t[2]), None)
     if primary and tracked_primary and primary.sophos_name.lower() == tracked_primary[0].lower():
         new_type = SOPHOS_TYPE_MAP.get(primary.sophos_type, primary.sophos_type)
+        if (new_type, tracked_primary[1]) == ("IPHostGroup", "IPHost") and _as_ip_list(
+                plan, primary, tracked_objects, existing_names):
+            return plan
         if new_type != tracked_primary[1]:
             plan.action = "manual"
             plan.reason = (
@@ -251,6 +254,51 @@ def plan_alias_update(plan, existing_names, tracked_objects, changes=None):
             "No longer used by this alias, removed after the update: "
             + ", ".join(n for n, _ in plan.obsolete_objects))
     return plan
+
+
+def _as_ip_list(plan, group, tracked_objects, existing_names):
+    """Update an IP host that became a group in pfSense to an IP list instead.
+
+    Sophos cannot turn an IPHost into an IPHostGroup, but an IPHost can hold
+    a list of addresses (HostType IPList). Keeping the object and its name
+    means the rules using it keep working. Only for plain IP addresses.
+    Returns True when the plan was converted.
+    """
+    members = [o for o in plan.objects if o.is_member]
+    ips = [o.kwargs.get("ip_address") for o in members]
+    if not members or any(o.sophos_type != "ip_host" or o.kwargs.get("host_type") != "IP"
+                          or not _is_ip_address(ips[i] or "") for i, o in enumerate(members)):
+        return False
+    if group.sophos_name.lower() not in {n.lower() for n in existing_names.get("ip_hosts", set())}:
+        return False
+    plan.objects = [PlannedObject(
+        sophos_type="ip_host",
+        sophos_name=group.sophos_name,
+        method=IP_LIST_METHOD,
+        kwargs={"name": group.sophos_name, "ip_addresses": ips},
+        update=True,
+    )]
+    planned = group.sophos_name.lower()
+    plan.obsolete_objects = [(name, sophos_type) for name, sophos_type, _ in tracked_objects
+                             if name.lower() != planned]
+    plan.action = "update"
+    plan.reason = (f"Update on Sophos: IP host becomes an IP list with {len(ips)} addresses "
+                   "(same object, rules using it keep working)")
+    plan.warnings = [w for w in plan.warnings
+                     if not (isinstance(w, str) and "will be reused" in w)]
+    return True
+
+
+# PlannedObject.method for an IPHost of type IPList (no SDK method for it)
+IP_LIST_METHOD = "update_ip_list"
+
+
+def _ip_list_xml(name, ip_addresses):
+    """IPHost XML of type IPList (comma-separated addresses)."""
+    return (f"<IPHost><Name>{_xml_escape(name)}</Name><IPFamily>IPv4</IPFamily>"
+            f"<HostType>IPList</HostType>"
+            f"<ListOfIPAddresses>{_xml_escape(','.join(ip_addresses))}</ListOfIPAddresses>"
+            f"</IPHost>")
 
 
 def _mark_existing_members(plan, existing_names):
@@ -695,7 +743,7 @@ def execute_alias_migration(client, plan):
             alias_id=plan.alias_id,
             success=plan.action == "exists",
             status="migrated" if plan.action == "exists" else "skipped",
-            error=None,
+            error=None if plan.action == "exists" else plan.reason,
         )
 
     created = []
@@ -706,6 +754,14 @@ def execute_alias_migration(client, plan):
             if obj.exists:
                 reused.append(obj.sophos_name)
                 logger.info("Reusing existing %s: %s", obj.sophos_type, obj.sophos_name)
+                continue
+            if obj.method == IP_LIST_METHOD:
+                _retry_on_rate_limit(
+                    client.submit_xml,
+                    _ip_list_xml(obj.kwargs["name"], obj.kwargs["ip_addresses"]),
+                    set_operation="update")
+                updated.append(obj.sophos_name)
+                logger.info("Updated %s to IP list: %s", obj.sophos_type, obj.sophos_name)
                 continue
             method = getattr(client, obj.method)
             if obj.update:
@@ -1297,6 +1353,7 @@ def execute_fwrule_migration(client, planned_rule):
             success=planned_rule.action == "exists",
             status="migrated" if planned_rule.action == "exists" else "skipped",
             rule_name=planned_rule.rule_name,
+            error=None if planned_rule.action == "exists" else planned_rule.reason,
         )
 
     try:
@@ -1978,6 +2035,7 @@ def execute_nat_migration(client, planned_nat):
             success=planned_nat.action == "exists",
             status="migrated" if planned_nat.action == "exists" else "skipped",
             rule_name=planned_nat.rule_name,
+            error=None if planned_nat.action == "exists" else planned_nat.reason,
         )
 
     try:
