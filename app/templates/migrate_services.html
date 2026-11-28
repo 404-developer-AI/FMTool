@@ -22,6 +22,10 @@
     <p class="page-description">
         Services required by firewall and NAT rules. Analyze rules to find missing services, create them on Sophos, or rollback created services.
     </p>
+    <p class="page-description">
+        <strong>Unused</strong>: created by FMTool for a rule, but no pfSense rule needs it any more (e.g. a port changed).
+        Update the changed rules first — Sophos refuses to delete a service that a rule still uses.
+    </p>
 </div>
 
 <div class="migrate-controls">
@@ -30,6 +34,7 @@
         <option value="">All statuses</option>
         <option value="pending">Pending</option>
         <option value="migrated">Migrated</option>
+        <option value="unused">Unused (no rule needs it)</option>
         <option value="exists">Exists on Sophos</option>
     </select>
     <span class="match-count">Showing <span id="visible-count">0</span> of <span id="total-count">0</span></span>

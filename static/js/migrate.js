@@ -216,6 +216,7 @@
         let html = '';
         for (const plan of plans) {
             const actionClass = plan.action === 'create' ? 'dryrun-create' :
+                                plan.action === 'update' ? 'dryrun-update' :
                                 plan.action === 'exists' ? 'dryrun-exists' :
                                 plan.action === 'skip' ? 'dryrun-skip' : 'dryrun-manual';
             const severity = getDryrunSeverity(plan);
@@ -239,11 +240,20 @@
                 html += '<div class="planned-objects">';
                 for (const obj of plan.objects) {
                     const memberTag = (obj.is_member ? ' <span class="member-tag">member</span>' : '') +
-                                      (obj.exists ? ' <span class="member-tag">exists — reused</span>' : '');
+                                      (obj.exists ? ' <span class="member-tag">exists — reused</span>' : '') +
+                                      (obj.update ? ' <span class="member-tag">update</span>' :
+                                       plan.action === 'update' ? ' <span class="member-tag">new</span>' : '');
                     html += `<div class="planned-object">`;
                     html += `<span class="object-type">${escapeHtml(obj.sophos_type)}</span>`;
                     html += `<span class="object-name">${escapeHtml(obj.sophos_name)}</span>`;
                     html += memberTag;
+                    html += `</div>`;
+                }
+                for (const obj of (plan.obsolete_objects || [])) {
+                    html += `<div class="planned-object">`;
+                    html += `<span class="object-type">${escapeHtml(obj.sophos_type)}</span>`;
+                    html += `<span class="object-name">${escapeHtml(obj.sophos_name)}</span>`;
+                    html += ' <span class="member-tag">remove</span>';
                     html += `</div>`;
                 }
                 html += '</div>';
@@ -491,7 +501,7 @@
         return Array.from(document.querySelectorAll('.alias-checkbox:checked'))
             .filter(cb => {
                 const row = cb.closest('.migrate-row');
-                return row && row.dataset.status === 'migrated';
+                return row && ['migrated', 'changed', 'removed'].includes(row.dataset.status);
             })
             .map(cb => parseInt(cb.value));
     }

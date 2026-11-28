@@ -2070,3 +2070,49 @@ a:hover {
     color: var(--color-danger, #e74c3c);
     text-decoration: line-through;
 }
+
+/* Migrated item changed in pfSense since: Sophos has the old version */
+.status-badge.changed {
+    background: rgba(243, 156, 18, 0.18);
+    color: #b9770e;
+}
+
+/* Service created for a rule that no rule needs any more */
+.status-badge.unused {
+    background: rgba(127, 140, 141, 0.18);
+    color: #616a6b;
+}
+
+.change-note {
+    font-size: 0.75rem;
+    color: #b9770e;
+    margin-top: 2px;
+}
+
+.change-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+    border-left: 4px solid #f39c12;
+    background: rgba(243, 156, 18, 0.1);
+    border-radius: 4px;
+}
+
+.dryrun-item.dryrun-update {
+    border-left-color: #f39c12;
+}
+
+.bar-changed {
+    background: #f39c12;
+}
+
+.status-summary .changed {
+    color: #b9770e;
+}
+
+.status-summary .removed {
+    color: var(--color-danger, #e74c3c);
+}

@@ -22,6 +22,17 @@
     <p>{{ rules|length }} rules — migrate pfSense firewall rules to Sophos</p>
 </div>
 
+{% set changed_count = rules|selectattr('migration_status', 'equalto', 'changed')|list|length %}
+{% if changed_count %}
+<div class="change-banner">
+    <div>
+        <strong>{{ changed_count }} rule(s) changed in pfSense</strong> since {{ 'it was' if changed_count == 1 else 'they were' }} migrated
+        — Sophos still has the old version. Select them, run <strong>Dry Run</strong> and <strong>Migrate Selected</strong>: they are updated in place on Sophos. They keep their position in the rule order.
+    </div>
+    <button type="button" class="btn btn-small" onclick="var f=document.getElementById('status-filter');f.value='changed';f.dispatchEvent(new Event('change'));">Show changed</button>
+</div>
+{% endif %}
+
 {% if not configured %}
 <div class="ssl-warning">
     <strong>Sophos API not configured.</strong>
@@ -227,7 +238,7 @@
                 <td class="col-checkbox">
                     <input type="checkbox" class="rule-checkbox" value="{{ rule.id }}">
                 </td>
-                <td><span class="status-badge {{ rule.migration_status or 'pending' }}">{{ rule.migration_status or 'pending' }}</span></td>
+                <td><span class="status-badge {{ rule.migration_status or 'pending' }}"{% if rule.changes %} title="Changed in pfSense: {{ rule.changes|join('; ') }}"{% endif %}>{{ rule.migration_status or 'pending' }}</span></td>
                 <td>{{ rule.type or 'pass' }}</td>
                 <td>{{ rule.interface or '' }}</td>
                 <td>{{ rule.protocol or '' }}</td>
@@ -244,7 +255,7 @@
                 </td>
                 <td>{{ rule.destination_port or '' }}</td>
                 <td>{{ rule.nat_destination or '' }}</td>
-                <td>{{ rule.descr or '' }}</td>
+                <td>{{ rule.descr or '' }}{% if rule.changes %}<div class="change-note">{{ rule.changes|join('; ') }}</div>{% endif %}</td>
                 <td>{% if rule.disabled %}Yes{% endif %}</td>
                 <td>{% if rule.migration_status and rule.migration_status != 'pending' %}<button class="btn-log btn-sm" data-id="{{ rule.id }}" data-name="{{ rule.descr or 'rule_' ~ rule.id }}" data-category="firewall_rules" title="View log">Log</button>{% endif %}</td>
             </tr>

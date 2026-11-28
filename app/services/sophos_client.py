@@ -1,8 +1,12 @@
 """Sophos XGS API client wrapper for FMTool."""
 
 import logging
+import os
+import re
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import urllib3
 from requests.exceptions import ConnectionError, Timeout
@@ -597,6 +601,79 @@ def remove_object(app_config, xml_tag, name):
         return False, str(e)
     except Exception as e:
         return False, str(e)
+
+
+# --- Updating existing objects ---
+
+_UPDATE_TEMPLATE_DIR = None
+
+
+def _update_template_dir():
+    """Directory with copies of the SDK create templates that update instead.
+
+    The SDK create_* methods render a Jinja template with <Set operation="add">.
+    Sophos updates an existing object (by Name) from the same XML with
+    operation="update", so the copies differ only in that attribute. This
+    keeps object building in one place (the SDK) for create and update.
+    """
+    global _UPDATE_TEMPLATE_DIR
+    if _UPDATE_TEMPLATE_DIR and os.path.isdir(_UPDATE_TEMPLATE_DIR):
+        return _UPDATE_TEMPLATE_DIR
+    # sophosfirewall_python is a namespace package (no __file__): use a module
+    from sophosfirewall_python import api_client
+    src_dir = os.path.join(os.path.dirname(api_client.__file__), "templates")
+    dst_dir = tempfile.mkdtemp(prefix="fmtool_sophos_update_")
+    for filename in os.listdir(src_dir):
+        if not filename.startswith("create") or not filename.endswith(".j2"):
+            continue
+        with open(os.path.join(src_dir, filename), encoding="utf-8") as f:
+            text = f.read()
+        text = re.sub(r'<Set\s+operation="[a-z]+"\s*>', '<Set operation="update">', text)
+        with open(os.path.join(dst_dir, filename), "w", encoding="utf-8") as f:
+            f.write(text)
+    _UPDATE_TEMPLATE_DIR = dst_dir
+    return dst_dir
+
+
+@contextmanager
+def update_mode(client):
+    """Within this block the client's create_* methods update existing objects.
+
+    Usage:
+        with update_mode(client):
+            client.create_ip_host(name="x", ip_address="192.0.2.1")
+    """
+    api = client.client
+    original = api.submit_template
+    template_dir = _update_template_dir()
+
+    def submit_as_update(filename, template_vars, template_dir_arg=None,
+                         timeout=30, debug=False):
+        return original(filename, template_vars, template_dir, timeout, debug)
+
+    api.submit_template = submit_as_update
+    try:
+        yield client
+    finally:
+        del api.submit_template  # back to the class method
+
+
+def get_rule(client, xml_tag, name):
+    """A FirewallRule or NATRule as it is on Sophos (dict from the XML API).
+
+    Returns None when the rule does not exist.
+    """
+    try:
+        resp = _retry_on_rate_limit(client.get_tag_with_filter, xml_tag=xml_tag,
+                                    key="Name", value=name, operator="=")
+    except SophosFirewallZeroRecords:
+        return None
+    data = (resp or {}).get("Response", {}).get(xml_tag)
+    if isinstance(data, list):
+        data = next((d for d in data if d.get("Name", "").lower() == name.lower()), None)
+    if not isinstance(data, dict) or not data.get("Name"):
+        return None
+    return data
 
 
 def _extract_nested(data, key):

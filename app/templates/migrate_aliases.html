@@ -22,6 +22,17 @@
     <p>{{ aliases|length }} aliases — migrate pfSense aliases to Sophos objects</p>
 </div>
 
+{% set changed_count = aliases|selectattr('migration_status', 'equalto', 'changed')|list|length %}
+{% if changed_count %}
+<div class="change-banner">
+    <div>
+        <strong>{{ changed_count }} alias(es) changed in pfSense</strong> since {{ 'it was' if changed_count == 1 else 'they were' }} migrated
+        — Sophos still has the old version. Select them, run <strong>Dry Run</strong> and <strong>Migrate Selected</strong>: they are updated in place on Sophos. Rules using them keep working.
+    </div>
+    <button type="button" class="btn btn-small" onclick="var f=document.getElementById('status-filter');f.value='changed';f.dispatchEvent(new Event('change'));">Show changed</button>
+</div>
+{% endif %}
+
 {% if not configured %}
 <div class="ssl-warning">
     <strong>Sophos API not configured.</strong>
@@ -112,7 +123,7 @@
                 <td class="col-checkbox">
                     <input type="checkbox" class="alias-checkbox" value="{{ alias.id }}">
                 </td>
-                <td><span class="status-badge {{ alias.migration_status or 'pending' }}">{{ alias.migration_status or 'pending' }}</span></td>
+                <td><span class="status-badge {{ alias.migration_status or 'pending' }}"{% if alias.changes %} title="Changed in pfSense: {{ alias.changes|join('; ') }}"{% endif %}>{{ alias.migration_status or 'pending' }}</span></td>
                 <td>{{ alias.name }}</td>
                 <td>{{ alias.type or '' }}</td>
                 <td><span class="usage-badge usage-{{ alias.usage.state }}">{{ alias.usage.label }}</span></td>
@@ -124,7 +135,7 @@
                     </div>
                     {% endif %}
                 </td>
-                <td>{{ alias.descr or '' }}</td>
+                <td>{{ alias.descr or '' }}{% if alias.changes %}<div class="change-note">{{ alias.changes|join('; ') }}</div>{% endif %}</td>
                 <td>{% if alias.migration_status and alias.migration_status != 'pending' %}<button class="btn-log btn-sm" data-id="{{ alias.id }}" data-name="{{ alias.name }}" data-category="aliases" title="View log">Log</button>{% endif %}</td>
             </tr>
             {% endfor %}

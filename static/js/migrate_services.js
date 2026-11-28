@@ -89,7 +89,8 @@
                 .slice(0, 3)
                 .join(', ') + (svc.used_by && svc.used_by.length > 3 ? ` +${svc.used_by.length - 3} more` : '');
 
-            const canSelect = svc.status === 'pending' || svc.status === 'migrated';
+            // 'unused': created by FMTool for a rule that no longer needs it — can be rolled back
+            const canSelect = svc.status === 'pending' || svc.status === 'migrated' || svc.status === 'unused';
 
             tr.innerHTML = `
                 <td class="col-checkbox">
@@ -143,7 +144,7 @@
         let hasMigrated = false;
         checked.forEach(cb => {
             if (cb.dataset.status === 'pending') hasPending = true;
-            if (cb.dataset.status === 'migrated') hasMigrated = true;
+            if (cb.dataset.status === 'migrated' || cb.dataset.status === 'unused') hasMigrated = true;
         });
         btnCreate.disabled = !hasPending;
         btnRollback.disabled = !hasMigrated;
@@ -213,7 +214,7 @@
     // --- Rollback services ---
     btnRollback.addEventListener('click', function() {
         const selected = Array.from(document.querySelectorAll('.svc-checkbox:checked'))
-            .filter(cb => cb.dataset.status === 'migrated')
+            .filter(cb => cb.dataset.status === 'migrated' || cb.dataset.status === 'unused')
             .map(cb => cb.dataset.name);
 
         if (selected.length === 0) {
@@ -235,7 +236,7 @@
         rollbackModal.style.display = 'none';
 
         const selected = Array.from(document.querySelectorAll('.svc-checkbox:checked'))
-            .filter(cb => cb.dataset.status === 'migrated')
+            .filter(cb => cb.dataset.status === 'migrated' || cb.dataset.status === 'unused')
             .map(cb => cb.dataset.name);
 
         btnCreate.disabled = true;
@@ -317,6 +318,11 @@
         const rows = document.querySelectorAll('#services-tbody .migrate-row');
         for (const row of rows) {
             if (row.dataset.name === name) {
+                if (row.dataset.status === 'unused' && newStatus === 'pending') {
+                    // Rolled back and no rule needs it: gone for good
+                    row.remove();
+                    break;
+                }
                 row.dataset.status = newStatus;
                 row.dataset.search = row.dataset.search.replace(/^\S+/, newStatus);
                 const badge = row.querySelector('.status-badge');

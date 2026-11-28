@@ -24,9 +24,11 @@ def create_app():
     os.makedirs(app.config["BRANDING_FOLDER"], exist_ok=True)
 
     # Initialize database
-    from app.models.database import init_db
+    from app.models.database import backfill_changes_from_history, init_db
 
     init_db(app.config["DATABASE_PATH"])
+    # Once: flag migrated items that changed in pfSense before change detection existed
+    backfill_changes_from_history(app.config["DATABASE_PATH"], app.config["UPLOAD_FOLDER"])
 
     # Register blueprints
     from app.routes.main import main_bp

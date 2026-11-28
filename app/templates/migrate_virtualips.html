@@ -27,6 +27,17 @@
     Virtual IPs cannot be migrated via the Sophos API. Follow the instructions below to configure them manually on your Sophos XGS.
 </div>
 
+{% set changed_count = vips|selectattr('migration_status', 'equalto', 'changed')|list|length %}
+{% if changed_count %}
+<div class="change-banner">
+    <div>
+        <strong>{{ changed_count }} virtual IP(s) changed in pfSense</strong> since they were handled.
+        Adjust them by hand on Sophos (see the changes in the Status column), then mark the changes as done.
+    </div>
+    <button type="button" class="btn btn-small" id="btn-ack-changes">Changes done on Sophos</button>
+</div>
+{% endif %}
+
 {% if vips %}
 <div class="migrate-controls">
     <button class="btn btn-warning" id="btn-skip-all">Mark All as Skipped</button>
@@ -48,12 +59,12 @@
         <tbody>
             {% for vip in vips %}
             <tr data-status="{{ vip.migration_status or 'pending' }}">
-                <td><span class="status-badge {{ vip.migration_status or 'pending' }}">{{ vip.migration_status or 'pending' }}</span></td>
+                <td><span class="status-badge {{ vip.migration_status or 'pending' }}"{% if vip.changes %} title="Changed in pfSense: {{ vip.changes|join('; ') }}"{% endif %}>{{ vip.migration_status or 'pending' }}</span></td>
                 <td>{{ vip.mode or '' }}</td>
                 <td>{{ vip.interface or '' }}</td>
                 <td>{{ vip.subnet or '' }}</td>
                 <td>{{ vip.subnet_bits or '' }}</td>
-                <td>{{ vip.descr or '' }}</td>
+                <td>{{ vip.descr or '' }}{% if vip.changes %}<div class="change-note">{{ vip.changes|join('; ') }}</div>{% endif %}</td>
                 <td class="vip-instructions">
                     {% if vip.mode == 'ipalias' %}
                     Add <strong>{{ vip.subnet }}</strong> as Additional Address on the interface:<br>
@@ -81,6 +92,29 @@
 {% endif %}
 
 <script>
+(function() {
+    const btnAck = document.getElementById('btn-ack-changes');
+    if (btnAck) {
+        btnAck.addEventListener('click', async function() {
+            if (!confirm('Have you applied the pfSense changes of these virtual IPs on Sophos?')) return;
+            btnAck.disabled = true;
+            try {
+                const resp = await fetch('/migrate/virtual-ips/acknowledge', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+                const data = await resp.json();
+                if (data.success) {
+                    window.location.reload();
+                    return;
+                }
+                if (window.showToast) showToast(data.message || 'Failed to update status', 'error');
+            } catch (e) {
+                if (window.showToast) showToast('Failed to update status', 'error');
+            }
+            btnAck.disabled = false;
+        });
+    }
+})();
+
 (function() {
     const btnSkipAll = document.getElementById('btn-skip-all');
     if (!btnSkipAll) return;

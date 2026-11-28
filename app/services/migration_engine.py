@@ -1,11 +1,14 @@
 """Migration engine: maps pfSense aliases to Sophos XGS objects."""
 
+import copy
 import ipaddress
 import logging
 import re
 from dataclasses import dataclass, field
 
-from app.services.sophos_client import _retry_on_rate_limit
+import xmltodict
+
+from app.services.sophos_client import _retry_on_rate_limit, get_rule, update_mode
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,7 @@ class PlannedObject:
     kwargs: dict
     is_member: bool = False
     exists: bool = False    # member already on Sophos — reuse instead of create
+    update: bool = False    # already on Sophos — update it in place (action "update")
 
 
 @dataclass
@@ -27,12 +31,15 @@ class MigrationPlan:
     alias_id: int
     alias_name: str
     alias_type: str
-    action: str             # create, skip, exists, manual
+    action: str             # create, update, skip, exists, manual
     reason: str
     objects: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     invalid_entries: list = field(default_factory=list)  # unusable address entries
     drop_invalid: bool = False  # user chose to migrate without invalid entries
+    # update: objects created earlier for this alias that the new version no
+    # longer uses — [(sophos_name, sophos_type)], removed after the update
+    obsolete_objects: list = field(default_factory=list)
 
 
 @dataclass
@@ -42,6 +49,7 @@ class MigrationResult:
     status: str             # migrated, failed, skipped
     objects_created: list = field(default_factory=list)
     objects_reused: list = field(default_factory=list)
+    objects_updated: list = field(default_factory=list)
     error: str = None
 
 
@@ -158,6 +166,91 @@ _EXISTING_CATEGORY = {
     "service": "services",
     "service_group": "service_groups",
 }
+
+
+# PlannedObject.sophos_type -> Sophos XML tag (as stored in sophos_objects)
+SOPHOS_TYPE_MAP = {
+    "ip_host": "IPHost",
+    "ip_host_group": "IPHostGroup",
+    "fqdn_host": "FQDNHost",
+    "fqdn_host_group": "FQDNHostGroup",
+    "service": "Service",
+    "service_group": "ServiceGroup",
+}
+
+
+def plan_alias_update(plan, existing_names, tracked_objects, changes=None):
+    """Turn a create plan into an update of the alias already on Sophos.
+
+    For an alias whose pfSense config changed after it was migrated. Objects
+    that already exist on Sophos are updated in place (so rules using them
+    keep working), new members are created, and members created earlier that
+    the new version no longer uses are removed afterwards.
+
+    Args:
+        plan: MigrationPlan from plan_alias_migration()
+        existing_names: dict of sets from get_existing_object_names()
+        tracked_objects: [(sophos_name, sophos_type, is_member)] created
+            earlier for this alias (sophos_objects)
+        changes: optional readable change list for the plan warnings
+    """
+    if changes:
+        plan.warnings.insert(0, "Changed in pfSense since the migration: " + "; ".join(changes))
+    if plan.action not in ("create", "exists"):
+        # skip/manual: the new version cannot be migrated as is
+        if plan.action in ("skip", "manual"):
+            plan.reason += " — the old version is still on Sophos; roll it back if it is no longer needed."
+        return plan
+
+    primary = next((o for o in plan.objects if not o.is_member), None)
+    tracked_primary = next((t for t in tracked_objects if not t[2]), None)
+    if primary and tracked_primary and primary.sophos_name.lower() == tracked_primary[0].lower():
+        new_type = SOPHOS_TYPE_MAP.get(primary.sophos_type, primary.sophos_type)
+        if new_type != tracked_primary[1]:
+            plan.action = "manual"
+            plan.reason = (
+                f"Type changed on pfSense: Sophos has {tracked_primary[1]} '{tracked_primary[0]}', "
+                f"the new version needs {new_type}. Sophos cannot change the type of an "
+                "object in place — roll it back (remove it from the rules first) and migrate again."
+            )
+            return plan
+
+    existing_any = 0
+    for obj in plan.objects:
+        category = _EXISTING_CATEGORY.get(obj.sophos_type)
+        existing_lower = {n.lower() for n in existing_names.get(category, set())}
+        obj.exists = False
+        obj.update = obj.sophos_name.lower() in existing_lower
+        existing_any += obj.update
+
+    planned = {(o.sophos_name.lower(), SOPHOS_TYPE_MAP.get(o.sophos_type, o.sophos_type))
+               for o in plan.objects}
+    plan.obsolete_objects = [(name, sophos_type) for name, sophos_type, _ in tracked_objects
+                             if (name.lower(), sophos_type) not in planned]
+
+    # Drop the "member objects already exist" note from the create planning
+    plan.warnings = [w for w in plan.warnings
+                     if not (isinstance(w, str) and "will be reused" in w)]
+
+    if not existing_any:
+        plan.action = "create"
+        plan.reason = "Not found on Sophos — will be created again. " + plan.reason
+        return plan
+
+    n_update = sum(o.update for o in plan.objects)
+    n_create = len(plan.objects) - n_update
+    parts = [f"{n_update} updated"]
+    if n_create:
+        parts.append(f"{n_create} created")
+    if plan.obsolete_objects:
+        parts.append(f"{len(plan.obsolete_objects)} removed")
+    plan.action = "update"
+    plan.reason = f"Update on Sophos: {', '.join(parts)}"
+    if plan.obsolete_objects:
+        plan.warnings.append(
+            "No longer used by this alias, removed after the update: "
+            + ", ".join(n for n, _ in plan.obsolete_objects))
+    return plan
 
 
 def _mark_existing_members(plan, existing_names):
@@ -597,7 +690,7 @@ def execute_alias_migration(client, plan):
     Returns:
         MigrationResult
     """
-    if plan.action != "create":
+    if plan.action not in ("create", "update"):
         return MigrationResult(
             alias_id=plan.alias_id,
             success=plan.action == "exists",
@@ -607,6 +700,7 @@ def execute_alias_migration(client, plan):
 
     created = []
     reused = []
+    updated = []
     try:
         for obj in plan.objects:
             if obj.exists:
@@ -614,6 +708,12 @@ def execute_alias_migration(client, plan):
                 logger.info("Reusing existing %s: %s", obj.sophos_type, obj.sophos_name)
                 continue
             method = getattr(client, obj.method)
+            if obj.update:
+                with update_mode(client):
+                    _retry_on_rate_limit(method, **obj.kwargs)
+                updated.append(obj.sophos_name)
+                logger.info("Updated %s: %s", obj.sophos_type, obj.sophos_name)
+                continue
             _retry_on_rate_limit(method, **obj.kwargs)
             created.append(obj.sophos_name)
             logger.info("Created %s: %s", obj.sophos_type, obj.sophos_name)
@@ -624,18 +724,22 @@ def execute_alias_migration(client, plan):
             status="migrated",
             objects_created=created,
             objects_reused=reused,
+            objects_updated=updated,
         )
     except Exception as e:
         logger.error("Migration failed for alias %s: %s", plan.alias_name, e)
         error_msg = str(e)
-        if created:
-            error_msg = f"Partial failure — created {', '.join(created)} before error: {e}"
+        done = created + updated
+        if done:
+            error_msg = f"Partial failure — created/updated {', '.join(done)} before error: {e}"
         return MigrationResult(
             alias_id=plan.alias_id,
+            # An update that fails leaves the old version on Sophos: keep 'changed'
             success=False,
-            status="failed",
+            status="failed" if plan.action == "create" else "changed",
             objects_created=created,
             objects_reused=reused,
+            objects_updated=updated,
             error=error_msg,
         )
 
@@ -651,6 +755,7 @@ def plan_to_dict(plan):
         "warnings": plan.warnings,
         "invalid_entries": plan.invalid_entries,
         "drop_invalid": plan.drop_invalid,
+        "obsolete_objects": [{"sophos_name": n, "sophos_type": t} for n, t in plan.obsolete_objects],
         "objects": [
             {
                 "sophos_type": obj.sophos_type,
@@ -658,6 +763,7 @@ def plan_to_dict(plan):
                 "method": obj.method,
                 "is_member": obj.is_member,
                 "exists": obj.exists,
+                "update": obj.update,
             }
             for obj in plan.objects
         ],
@@ -672,6 +778,7 @@ def result_to_dict(result):
         "status": result.status,
         "objects_created": result.objects_created,
         "objects_reused": result.objects_reused,
+        "objects_updated": result.objects_updated,
         "error": result.error,
     }
 
@@ -766,19 +873,21 @@ class PlannedRule:
     rule_id: int
     rule_name: str
     pf_description: str
-    action: str             # create, skip, exists
+    action: str             # create, update, skip, exists
     reason: str
     rule_params: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    update_target: str = None   # update: name of the rule on Sophos
 
 
 @dataclass
 class RuleMigrationResult:
     rule_id: int
     success: bool
-    status: str             # migrated, failed, skipped
+    status: str             # migrated, failed, skipped, changed (update failed)
     rule_name: str = None
     error: str = None
+    replaced_name: str = None   # update with a new name: the old rule's name
 
 
 def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
@@ -787,7 +896,7 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
                           prev_rule_name=None, dst_zone_override=None,
                           dst_network_override=None, nat_destination=None,
                           sophos_ip_lookup=None, public_ip_mappings=None,
-                          nat_rule=None):
+                          nat_rule=None, update_target=None, changes=None):
     """Generate a migration plan for a single pfSense firewall rule.
 
     Args:
@@ -808,6 +917,9 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
         nat_rule: optional linked NAT rule {"protocol", "destination_port",
             "local_port"}; its public port becomes the service (see
             fw_rule_service_spec)
+        update_target: for a rule changed in pfSense after its migration, the
+            name of the rule on Sophos: the plan updates it (action "update")
+        changes: optional readable change list for the plan warnings
 
     Returns:
         PlannedRule
@@ -830,12 +942,12 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
     if not sophos_name:
         sophos_name = f"pf_rule_{rule_id}"
     plan.rule_name = sophos_name
+    if changes:
+        plan.warnings.append({"level": "orange", "text":
+            "Changed in pfSense since the migration: " + "; ".join(changes)})
 
     # Check duplicate
-    existing_lower = {n.lower() for n in existing_rule_names}
-    if sophos_name.lower() in existing_lower:
-        plan.action = "exists"
-        plan.reason = f"Rule '{sophos_name}' already exists on Sophos"
+    if _duplicate_rule_name(plan, sophos_name, existing_rule_names, update_target):
         return plan
 
     # Resolve source zone
@@ -961,6 +1073,8 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
         rule_params["after_rulename"] = prev_rule_name
     if missing_service_info:
         rule_params["_missing_service"] = missing_service_info
+    if not dst_zone_override:
+        rule_params["_dst_zone_default"] = True
 
     plan.rule_params = rule_params
     plan.reason = f"Create rule: {sophos_action} from {src_zone} to {dst_zone}"
@@ -968,7 +1082,189 @@ def plan_fwrule_migration(rule_row, zone_mappings, network_mappings,
     if disabled:
         plan.warnings.append({"level": "green", "text": "Rule is disabled in pfSense — will be created as disabled on Sophos"})
 
+    if update_target:
+        _as_rule_update(plan, update_target, ("position", "after_rulename", "before_rulename"))
+        if plan.action == "update" and not dst_zone_override:
+            # The zone chosen at migration time stays (see _merge_fwrule)
+            plan.warnings = [w for w in plan.warnings
+                             if not (isinstance(w, dict) and w.get("acknowledgeable"))]
+            plan.warnings.append({"level": "green", "text":
+                "Destination zone: keeps the zone set on Sophos (select one to change it)"})
+            plan.rule_params["dst_zones"] = ["(keep current)"]
+            plan.reason = plan.reason.replace(" to Any", " (destination zone unchanged)")
     return plan
+
+
+def _duplicate_rule_name(plan, sophos_name, existing_names, update_target):
+    """Stop the plan when its rule name is taken on Sophos. Returns True if so.
+
+    For an update the rule's own (old) name is not a clash; a new name that
+    another Sophos rule already uses is.
+    """
+    existing_lower = {n.lower() for n in existing_names}
+    if sophos_name.lower() not in existing_lower:
+        return False
+    if update_target is None:
+        plan.action = "exists"
+        plan.reason = f"Rule '{sophos_name}' already exists on Sophos"
+        return True
+    if sophos_name.lower() == update_target.lower():
+        return False
+    plan.action = "skip"
+    plan.reason = (f"Renamed in pfSense to '{sophos_name}', but another Sophos rule already "
+                   f"has that name. The old version '{update_target}' is still on Sophos.")
+    return True
+
+
+def _as_rule_update(plan, update_target, position_keys):
+    """Turn a create plan for a firewall/NAT rule into an update on Sophos.
+
+    The rule keeps its current place in the Sophos rule order: the position
+    is read from Sophos at execution time, so it is left out of the plan.
+    """
+    if plan.action != "create":
+        if plan.action == "skip":
+            plan.reason += f" — the old version '{update_target}' is still on Sophos."
+        return
+    plan.action = "update"
+    plan.update_target = update_target
+    for key in position_keys:
+        plan.rule_params.pop(key, None)
+    plan.reason = "Update on Sophos: " + plan.reason.split(": ", 1)[-1]
+    if plan.rule_name.lower() != update_target.lower():
+        plan.warnings.append({"level": "orange", "text":
+            f"Renamed in pfSense: the new rule '{plan.rule_name}' is placed right after "
+            f"'{update_target}', which is then deleted"})
+    else:
+        plan.warnings.append({"level": "green", "text":
+            "Keeps its position in the Sophos rule order and the settings made on Sophos"})
+
+
+def _sophos_list(child_tag, values, any_means_empty=True):
+    """{child_tag: values} for a Sophos list element, or None for none/'Any'."""
+    values = [v for v in (values or []) if v]
+    if not values or (any_means_empty and "Any" in values):
+        return None
+    return {child_tag: values[0] if len(values) == 1 else values}
+
+
+def _merge_ordered(data, updates, order):
+    """Apply updates to a Sophos element dict, keeping element order.
+
+    A None value removes the element. A new element is placed after the
+    element that precedes it in `order` (the SDK template order).
+    """
+    result = dict(data)
+    for key, value in updates.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = value
+    rank = {k: i for i, k in enumerate(order)}
+    keys = [k for k in data if k in result]
+    for key in result:
+        if key in keys:
+            continue
+        pos = len(keys)
+        if key in rank:
+            # after the last existing key that comes before it in the template
+            for i, existing in enumerate(keys):
+                if existing in rank and rank[existing] > rank[key]:
+                    pos = i
+                    break
+        keys.insert(pos, key)
+    return {k: result[k] for k in keys}
+
+
+_FW_POLICY_ORDER = [
+    "Action", "LogTraffic", "SkipLocalDestined", "SourceZones", "DestinationZones",
+    "Schedule", "SourceNetworks", "DestinationNetworks", "Services",
+]
+
+_NAT_ORDER = [
+    "Name", "Description", "IPFamily", "Status", "Position", "After", "Before",
+    "LinkedFirewallrule", "OriginalDestinationNetworks", "TranslatedDestination",
+    "OriginalServices", "TranslatedService",
+]
+
+
+def _merge_fwrule(data, params):
+    """Put the pfSense-derived fields of a rule plan into the Sophos rule.
+
+    Everything else (security features, schedule, a destination zone chosen
+    at migration time) stays as it is on Sophos.
+    """
+    data["Description"] = params.get("description", "")
+    data["Status"] = params.get("status", "Enable")
+    updates = {
+        "Action": params.get("action"),
+        "LogTraffic": params.get("log"),
+        "SourceZones": _sophos_list("Zone", params.get("src_zones")),
+        "SourceNetworks": _sophos_list("Network", params.get("src_networks")),
+        "DestinationNetworks": _sophos_list("Network", params.get("dst_networks")),
+        "Services": _sophos_list("Service", params.get("service_list")),
+    }
+    if not params.get("_dst_zone_default"):
+        updates["DestinationZones"] = _sophos_list("Zone", params.get("dst_zones"))
+    data["NetworkPolicy"] = _merge_ordered(data.get("NetworkPolicy") or {}, updates,
+                                           _FW_POLICY_ORDER)
+    return data
+
+
+def _merge_natrule(data, params):
+    """Put the pfSense-derived fields of a NAT plan into the Sophos NAT rule."""
+    orig_svc = params.get("original_service")
+    updates = {
+        "Description": params.get("description", ""),
+        "IPFamily": params.get("ip_family", "IPv4"),
+        "Status": params.get("status", "Enable"),
+        "OriginalDestinationNetworks": _sophos_list(
+            "Network", [params.get("original_destination")], any_means_empty=False),
+        "TranslatedDestination": params.get("translated_destination") or "",
+        "OriginalServices": {"Service": orig_svc} if orig_svc else None,
+        "TranslatedService": params.get("translated_service") or "Original",
+    }
+    return _merge_ordered(data, updates, _NAT_ORDER)
+
+
+def _update_rule_on_sophos(client, plan, xml_tag, merge):
+    """Update a firewall/NAT rule on Sophos (read, change, write back).
+
+    Only the fields that come from pfSense change; the rule keeps its
+    position and any settings made on Sophos. When the rule was renamed in
+    pfSense (Sophos cannot rename), a copy with the new name is added right
+    after the old rule, and the old rule is deleted.
+
+    Returns:
+        (replaced_name or None, warning or None)
+    """
+    old = plan.update_target
+    existing = get_rule(client, xml_tag, old)
+    if existing is None:
+        raise RuntimeError(f"Rule '{old}' not found on Sophos — reset it to pending "
+                           "and migrate it again")
+    data = merge(copy.deepcopy(existing), plan.rule_params)
+    data.pop("@transactionid", None)
+    renamed = plan.rule_name.lower() != old.lower()
+    if renamed:
+        data["Name"] = plan.rule_name
+        data.pop("Before", None)
+        data.pop("After", None)
+        data["Position"] = "After"
+        # <After> goes right after <Position>
+        keys = list(data)
+        at = keys.index("Position") + 1
+        data = {k: data[k] for k in keys[:at]} | {"After": {"Name": old}} | {
+            k: data[k] for k in keys[at:]}
+    xml = xmltodict.unparse({xml_tag: data}, full_document=False)
+    _retry_on_rate_limit(client.submit_xml, xml, set_operation="add" if renamed else "update")
+    if not renamed:
+        return None, None
+    try:
+        _retry_on_rate_limit(client.remove, xml_tag, old)
+    except Exception as e:  # new rule is in place; the old one must go by hand
+        return old, f"New rule created, but the old rule '{old}' could not be deleted: {e}"
+    return old, None
 
 
 def execute_fwrule_migration(client, planned_rule):
@@ -981,6 +1277,20 @@ def execute_fwrule_migration(client, planned_rule):
     Returns:
         RuleMigrationResult
     """
+    if planned_rule.action == "update":
+        try:
+            replaced, warning = _update_rule_on_sophos(
+                client, planned_rule, "FirewallRule", _merge_fwrule)
+            logger.info("Updated firewall rule: %s", planned_rule.rule_name)
+            return RuleMigrationResult(
+                rule_id=planned_rule.rule_id, success=True, status="migrated",
+                rule_name=planned_rule.rule_name, error=warning, replaced_name=replaced)
+        except Exception as e:
+            logger.error("Failed to update rule %s: %s", planned_rule.update_target, e)
+            return RuleMigrationResult(
+                rule_id=planned_rule.rule_id, success=False, status="changed",
+                rule_name=planned_rule.rule_name, error=str(e))
+
     if planned_rule.action != "create":
         return RuleMigrationResult(
             rule_id=planned_rule.rule_id,
@@ -1019,6 +1329,7 @@ def planned_rule_to_dict(plan):
         "reason": plan.reason,
         "rule_params": plan.rule_params,
         "warnings": plan.warnings,
+        "update_target": plan.update_target,
     }
 
 
@@ -1030,6 +1341,7 @@ def rule_result_to_dict(result):
         "status": result.status,
         "rule_name": result.rule_name,
         "error": result.error,
+        "replaced_name": result.replaced_name,
     }
 
 
@@ -1263,27 +1575,29 @@ class PlannedNatRule:
     rule_id: int
     rule_name: str
     pf_description: str
-    action: str             # create, skip, exists
+    action: str             # create, update, skip, exists
     reason: str
     nat_xml: str = ""
     rule_params: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    update_target: str = None   # update: name of the NAT rule on Sophos
 
 
 @dataclass
 class NatRuleMigrationResult:
     rule_id: int
     success: bool
-    status: str             # migrated, failed, skipped
+    status: str             # migrated, failed, skipped, changed (update failed)
     rule_name: str = None
     error: str = None
+    replaced_name: str = None   # update with a new name: the old rule's name
 
 
 def plan_nat_migration(rule_row, existing_nat_names, existing_services,
                        existing_object_names, migrated_alias_names,
                        sophos_ip_lookup, prev_rule_name=None,
                        alias_address_lookup=None, orig_dest_override=None,
-                       public_ip_mappings=None):
+                       public_ip_mappings=None, update_target=None, changes=None):
     """Generate a migration plan for a single pfSense NAT (port forward) rule.
 
     Args:
@@ -1297,6 +1611,9 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
         alias_address_lookup: optional dict {alias_name: address_string} for resolving alias IPs
         orig_dest_override: optional Sophos interface reference (e.g. "#Port1:2") to override original destination
         public_ip_mappings: optional dict {public_ip: sophos_object} from the NAT page mapping
+        update_target: for a rule changed in pfSense after its migration, the
+            name of the NAT rule on Sophos: the plan updates it (action "update")
+        changes: optional readable change list for the plan warnings
 
     Returns:
         PlannedNatRule
@@ -1319,12 +1636,14 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
     if not sophos_name:
         sophos_name = f"pf_nat_{rule_id}"
     plan.rule_name = sophos_name
+    if changes:
+        plan.warnings.append({"level": "orange", "text":
+            "Changed in pfSense since the migration: " + "; ".join(changes)})
 
     # Check duplicate
-    existing_lower = {n.lower() for n in existing_nat_names}
-    if sophos_name.lower() in existing_lower:
-        plan.action = "exists"
-        plan.reason = f"NAT rule '{sophos_name}' already exists on Sophos"
+    if _duplicate_rule_name(plan, sophos_name, existing_nat_names, update_target):
+        if plan.action == "exists":
+            plan.reason = f"NAT rule '{sophos_name}' already exists on Sophos"
         return plan
 
     # Status
@@ -1557,8 +1876,10 @@ def plan_nat_migration(rule_row, existing_nat_names, existing_services,
     plan.rule_params = rule_params
     plan.reason = f"Create DNAT: {orig_dest_network} → {translated_dest}"
 
-    # Build XML
+    # Build XML (an update rebuilds it with the rule's current Sophos position)
     plan.nat_xml = _build_nat_rule_xml(rule_params)
+    if update_target:
+        _as_rule_update(plan, update_target, ("position", "after_rule_name", "before_rule_name"))
 
     return plan
 
@@ -1590,6 +1911,10 @@ def _build_nat_rule_xml(params):
         after_name = _xml_escape(params["after_rule_name"])
         xml += f"""
   <After><Name>{after_name}</Name></After>"""
+    elif position == "Before" and params.get("before_rule_name"):
+        before_name = _xml_escape(params["before_rule_name"])
+        xml += f"""
+  <Before><Name>{before_name}</Name></Before>"""
 
     xml += f"""
   <LinkedFirewallrule>None</LinkedFirewallrule>
@@ -1633,6 +1958,20 @@ def execute_nat_migration(client, planned_nat):
     Returns:
         NatRuleMigrationResult
     """
+    if planned_nat.action == "update":
+        try:
+            replaced, warning = _update_rule_on_sophos(
+                client, planned_nat, "NATRule", _merge_natrule)
+            logger.info("Updated NAT rule: %s", planned_nat.rule_name)
+            return NatRuleMigrationResult(
+                rule_id=planned_nat.rule_id, success=True, status="migrated",
+                rule_name=planned_nat.rule_name, error=warning, replaced_name=replaced)
+        except Exception as e:
+            logger.error("Failed to update NAT rule %s: %s", planned_nat.update_target, e)
+            return NatRuleMigrationResult(
+                rule_id=planned_nat.rule_id, success=False, status="changed",
+                rule_name=planned_nat.rule_name, error=str(e))
+
     if planned_nat.action != "create":
         return NatRuleMigrationResult(
             rule_id=planned_nat.rule_id,
@@ -1672,6 +2011,7 @@ def planned_nat_to_dict(plan):
         "rule_params": plan.rule_params,
         "warnings": plan.warnings,
         "nat_xml": plan.nat_xml,
+        "update_target": plan.update_target,
     }
 
 
@@ -1683,6 +2023,7 @@ def nat_result_to_dict(result):
         "status": result.status,
         "rule_name": result.rule_name,
         "error": result.error,
+        "replaced_name": result.replaced_name,
     }
 
 
@@ -1733,7 +2074,8 @@ def nat_translated_port(dst_port, local_port):
 
 
 def analyze_required_services(fw_rules, nat_rules, existing_services,
-                              migrated_alias_names, created_service_names):
+                              migrated_alias_names, created_service_names,
+                              rule_service_names=None):
     """Analyze all FW and NAT rules to build a complete service dependency overview.
 
     Args:
@@ -1742,12 +2084,15 @@ def analyze_required_services(fw_rules, nat_rules, existing_services,
         existing_services: List of Sophos service dicts (with details)
         migrated_alias_names: Set of alias names already migrated
         created_service_names: Set of service names created by FMTool (from sophos_objects)
+        rule_service_names: Set of service names FMTool created for rules
+            (not for aliases). Those no rule needs any more — e.g. after a
+            port changed in pfSense — are listed as 'unused'.
 
     Returns:
         List of dicts, one per unique service:
         {
             name, protocol, port, ports (optional),
-            status: 'exists' | 'migrated' | 'pending',
+            status: 'exists' | 'migrated' | 'pending' | 'unused',
             used_by: [{type: 'fw'|'nat', id, descr}],
         }
     """
@@ -1855,7 +2200,22 @@ def analyze_required_services(fw_rules, nat_rules, existing_services,
                 if ref not in service_map[key]["used_by"]:
                     service_map[key]["used_by"].append(ref)
 
-    # Sort: pending first, then migrated, then exists
-    status_order = {"pending": 0, "migrated": 1, "exists": 2}
+    # Services created for rules that no rule uses any more
+    details_by_name = {s["name"].lower(): s for s in existing_services}
+    for name in sorted(rule_service_names or ()):
+        sophos = details_by_name.get(name.lower())
+        if name.lower() in service_map or not sophos:
+            continue
+        detail = (sophos.get("details") or [{}])[0]
+        service_map[name.lower()] = {
+            "name": sophos["name"],
+            "protocol": detail.get("protocol", ""),
+            "port": detail.get("dst_port", ""),
+            "status": "unused",
+            "used_by": [],
+        }
+
+    # Sort: pending first, then unused, migrated, exists
+    status_order = {"pending": 0, "unused": 1, "migrated": 2, "exists": 3}
     return sorted(service_map.values(),
                   key=lambda s: (status_order.get(s["status"], 9), s["name"].lower()))

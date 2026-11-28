@@ -495,6 +495,12 @@ def init_db(db_path):
         );
     """)
 
+    # Columns added after the first release
+    for table in CHANGE_TRACKED_COLUMNS:
+        cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})")}
+        if "change_info" not in cols:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN change_info TEXT")
+
     conn.commit()
     conn.close()
 
@@ -820,12 +826,248 @@ def _upsert_list(cur, table, unique_cols, data_cols, items, import_id):
         f"ON CONFLICT({conflict_cols}) DO UPDATE SET {update_set}"
     )
 
+    tracked_cols = CHANGE_TRACKED_COLUMNS.get(table)
+    before = _load_tracked_rows(cur, table, unique_cols, tracked_cols) if tracked_cols else {}
+
     count = 0
     for item in items:
         values = [import_id] + [item[c] for c in unique_cols] + [item[c] for c in data_cols]
         cur.execute(sql, values)
         count += 1
+        if tracked_cols:
+            old = before.get(tuple(_norm(item[c]) for c in unique_cols))
+            if old:
+                _flag_change(cur, table, tracked_cols, old, item)
     return count
+
+
+# --- Change detection on re-import ---
+
+# Status for migrated items whose pfSense config changed in a newer backup:
+# the Sophos object still holds the old version and must be updated.
+CHANGED_STATUS = "changed"
+
+# Per table: the columns whose change matters for Sophos (timestamps, raw XML
+# and pfSense-only fields are left out to avoid false positives)
+CHANGE_TRACKED_COLUMNS = {
+    "aliases": ["type", "address", "descr"],
+    "firewall_rules": [
+        "type", "interface", "ipprotocol", "protocol",
+        "source_type", "source_value", "source_port", "source_not",
+        "destination_type", "destination_value", "destination_port", "destination_not",
+        "descr", "disabled", "log", "associated_rule_id"],
+    "nat_rules": [
+        "interface", "ipprotocol", "protocol",
+        "source_type", "source_value", "source_port",
+        "destination_type", "destination_value", "destination_port",
+        "target", "local_port", "descr", "disabled"],
+    "virtual_ips": ["mode", "interface", "descr", "type", "subnet", "subnet_bits"],
+}
+
+# Statuses whose items exist (or were handled) on Sophos, so a change in
+# pfSense needs action. Virtual IPs are configured by hand: 'skipped' there
+# usually means "done manually".
+_CHANGE_WATCHED_STATUSES = {
+    "aliases": {"migrated"},
+    "firewall_rules": {"migrated"},
+    "nat_rules": {"migrated"},
+    "virtual_ips": {"migrated", "skipped"},
+}
+
+
+def _norm(value, col=None):
+    """Normalize a column value for comparison."""
+    value = "" if value is None else str(value)
+    if col == "ipprotocol" and not value:
+        return "inet"  # pfSense leaves it out for IPv4
+    return value
+
+
+def _load_tracked_rows(cur, table, unique_cols, tracked_cols):
+    """Rows of a table before the upsert, keyed by their unique key."""
+    cols = ", ".join(["id", "migration_status", "change_info"] + unique_cols + tracked_cols)
+    rows = {}
+    for r in cur.execute(f"SELECT {cols} FROM {table}"):
+        r = dict(r)
+        rows[tuple(_norm(r[c]) for c in unique_cols)] = r
+    return rows
+
+
+def _flag_change(cur, table, tracked_cols, old, item):
+    """Mark an item 'changed' when its tracked columns differ from before.
+
+    change_info keeps the value from the version on Sophos (the first one
+    seen), so several imports in a row still show the full change, and a
+    change that is reverted in pfSense clears the flag again.
+    """
+    status = old["migration_status"]
+    info = json.loads(old["change_info"]) if old.get("change_info") else None
+    if status == CHANGED_STATUS and info:
+        previous_status = info.get("previous_status", "migrated")
+        fields = info.get("fields", {})
+    elif status == REMOVED_STATUS or status in _CHANGE_WATCHED_STATUSES[table]:
+        previous_status = "migrated" if status == REMOVED_STATUS else status
+        fields = {}
+    else:
+        return
+
+    for col in tracked_cols:
+        old_value = fields[col][0] if col in fields else _norm(old[col], col)
+        new_value = _norm(item.get(col), col)
+        if _norm(old_value, col) != new_value:
+            fields[col] = [old_value, new_value]
+        else:
+            fields.pop(col, None)
+
+    if fields:
+        cur.execute(
+            f"UPDATE {table} SET migration_status = ?, change_info = ? WHERE id = ?",
+            (CHANGED_STATUS, json.dumps({"previous_status": previous_status,
+                                         "fields": fields}), old["id"]))
+    elif status == CHANGED_STATUS:
+        # Changed back to what is on Sophos
+        cur.execute(
+            f"UPDATE {table} SET migration_status = ?, change_info = NULL WHERE id = ?",
+            (previous_status, old["id"]))
+
+
+# Unique key per change-tracked table, as in store_import
+_CHANGE_KEYS = {
+    "aliases": "name",
+    "firewall_rules": "tracker",
+    "nat_rules": "associated_rule_id",
+}
+
+CHANGE_BACKFILL_SETTING = "change_backfill_done"
+
+
+def backfill_changes_from_history(db_path, upload_folder):
+    """One-time check of migrated items against the backup they came from.
+
+    Change detection only works between imports made after it existed. For
+    items migrated earlier, find the backup that was loaded when the item was
+    last migrated (activity log + import history), and flag the item
+    'changed' when the current data differs from that backup.
+    Runs once per database. Returns {table: flagged_count}.
+    """
+    if get_setting(db_path, CHANGE_BACKFILL_SETTING):
+        return {}
+    from app.services.parser import ParseError, parse_pfsense_backup
+
+    conn = get_db(db_path)
+    imports = [dict(r) for r in conn.execute(
+        "SELECT id, filename, imported_at FROM imports ORDER BY imported_at")]
+    flagged = {}
+    if len(imports) > 1:
+        latest = imports[-1]
+        parsed_cache = {}
+
+        def backup_items(imp, table):
+            if imp["filename"] not in parsed_cache:
+                path = os.path.join(upload_folder, imp["filename"])
+                try:
+                    parsed_cache[imp["filename"]] = parse_pfsense_backup(path)
+                except (OSError, ParseError, Exception) as e:  # missing or unreadable file
+                    logger.warning("Change backfill: cannot read %s: %s", path, e)
+                    parsed_cache[imp["filename"]] = None
+            parsed = parsed_cache[imp["filename"]]
+            if not parsed:
+                return {}
+            key = _CHANGE_KEYS[table]
+            return {_norm(i.get(key)): i for i in parsed.get(table, [])}
+
+        events = conn.execute(
+            "SELECT category, item_id, MAX(timestamp) AS ts FROM activity_log "
+            "WHERE action_type IN ('migrate', 'check_duplicates') AND result = 'success' "
+            "AND item_id IS NOT NULL GROUP BY category, item_id").fetchall()
+        for ev in events:
+            table = ev["category"]
+            if table not in _CHANGE_KEYS:
+                continue
+            # The backup that was loaded at migration time
+            source = None
+            for imp in imports:
+                if imp["imported_at"] <= ev["ts"]:
+                    source = imp
+            if source is None or source["filename"] == latest["filename"]:
+                continue
+            tracked = CHANGE_TRACKED_COLUMNS[table]
+            row = conn.execute(
+                f"SELECT * FROM {table} WHERE id = ? AND migration_status = 'migrated'",
+                (ev["item_id"],)).fetchone()
+            if not row:
+                continue
+            row = dict(row)
+            old = backup_items(source, table).get(_norm(row[_CHANGE_KEYS[table]]))
+            if not old:
+                continue
+            fields = {}
+            for col in tracked:
+                if _norm(old.get(col), col) != _norm(row[col], col):
+                    fields[col] = [_norm(old.get(col), col), _norm(row[col], col)]
+            if fields:
+                conn.execute(
+                    f"UPDATE {table} SET migration_status = ?, change_info = ? WHERE id = ?",
+                    (CHANGED_STATUS, json.dumps({"previous_status": "migrated",
+                                                 "fields": fields}), row["id"]))
+                flagged[table] = flagged.get(table, 0) + 1
+        conn.commit()
+    conn.close()
+    set_setting(db_path, CHANGE_BACKFILL_SETTING, datetime.now(timezone.utc).isoformat())
+    if flagged:
+        logger.info("Change backfill flagged items as changed: %s", flagged)
+    return flagged
+
+
+def describe_changes(change_info):
+    """Readable list of changes from a change_info JSON string.
+
+    Returns e.g. ["target: web01 → web02"]; [] when there are none.
+    """
+    if not change_info:
+        return []
+    try:
+        fields = json.loads(change_info).get("fields", {})
+    except (ValueError, AttributeError):
+        return []
+    return [f"{col}: {old or '(empty)'} → {new or '(empty)'}"
+            for col, (old, new) in fields.items()]
+
+
+def get_change_fields(change_info):
+    """{column: [old, new]} from a change_info JSON string."""
+    if not change_info:
+        return {}
+    try:
+        return json.loads(change_info).get("fields", {})
+    except (ValueError, AttributeError):
+        return {}
+
+
+def acknowledge_changes(db_path, table_name, item_ids):
+    """Accept the pfSense changes of 'changed' items without a migration.
+
+    Used for items handled by hand on Sophos (e.g. virtual IPs): the status
+    goes back to what it was before the change. Returns rows updated.
+    """
+    if table_name not in CHANGE_TRACKED_COLUMNS or not item_ids:
+        return 0
+    conn = get_db(db_path)
+    placeholders = ", ".join("?" for _ in item_ids)
+    rows = conn.execute(
+        f"SELECT id, change_info FROM {table_name} WHERE migration_status = ? "
+        f"AND id IN ({placeholders})", [CHANGED_STATUS] + list(item_ids)).fetchall()
+    for r in rows:
+        try:
+            previous = json.loads(r["change_info"] or "{}").get("previous_status", "migrated")
+        except ValueError:
+            previous = "migrated"
+        conn.execute(
+            f"UPDATE {table_name} SET migration_status = ?, change_info = NULL WHERE id = ?",
+            (previous, r["id"]))
+    conn.commit()
+    conn.close()
+    return len(rows)
 
 
 # Tables filled per item by store_import (via _upsert_list)
@@ -1134,7 +1376,11 @@ def get_table_items(db_path, table_name):
     conn = get_db(db_path)
     rows = conn.execute(f"SELECT * FROM {table_name}").fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    items = [dict(r) for r in rows]
+    for item in items:
+        if "change_info" in item:
+            item["changes"] = describe_changes(item["change_info"])
+    return items
 
 
 def get_import_summary_with_status(db_path):
@@ -1189,6 +1435,7 @@ def update_migration_status(db_path, table_name, item_ids, status,
 
     Validates table_name against DETAIL_TABLES (has_status=True) and status
     against VALID_STATUSES to prevent SQL injection and invalid data.
+    Clears change_info (a pending pfSense change) on tables that track it.
     Items with status 'removed' (no longer in pfSense) are never changed; with
     delete_removed=True (after a successful rollback) they are deleted instead.
     Returns number of rows updated (or deleted).
@@ -1209,9 +1456,11 @@ def update_migration_status(db_path, table_name, item_ids, status,
             f"DELETE FROM {table_name} WHERE migration_status = ? AND id IN ({placeholders})",
             [REMOVED_STATUS] + list(item_ids),
         ).rowcount
+    # A new status settles a pending pfSense change (re-migrated, reset, skipped)
+    clear_change = ", change_info = NULL" if table_name in CHANGE_TRACKED_COLUMNS else ""
     cur = conn.execute(
-        f"UPDATE {table_name} SET migration_status = ? WHERE id IN ({placeholders}) "
-        "AND migration_status IS NOT ?",
+        f"UPDATE {table_name} SET migration_status = ?{clear_change} "
+        f"WHERE id IN ({placeholders}) AND migration_status IS NOT ?",
         [status] + list(item_ids) + [REMOVED_STATUS],
     )
     conn.commit()

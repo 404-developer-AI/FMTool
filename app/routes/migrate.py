@@ -10,7 +10,8 @@ from app.models.database import (
     get_zone_mappings, save_zone_mapping, delete_zone_mapping,
     get_network_alias_mappings, save_network_alias_mapping, delete_network_alias_mapping,
     get_public_ip_mappings, save_public_ip_mapping, delete_public_ip_mapping,
-    REMOVED_STATUS,
+    REMOVED_STATUS, CHANGED_STATUS, describe_changes, get_change_fields,
+    acknowledge_changes,
     insert_sophos_object, insert_sophos_objects_bulk,
     get_sophos_objects_for_items, delete_sophos_object_rows,
 )
@@ -19,11 +20,12 @@ from app.services.sophos_client import (
     get_existing_fw_rule_names, get_existing_nat_rule_names,
     get_zone_names, get_existing_services_with_details,
     get_interface_details, parallel_fetch_sophos_data,
-    SophosConnectionError, _retry_on_rate_limit,
+    SophosConnectionError, _retry_on_rate_limit, remove_object,
 )
 from app.services.sophos_cache import cache_invalidate
 from app.services.migration_engine import (
-    plan_alias_migration, execute_alias_migration, build_alias_usage, alias_usage_summary,
+    plan_alias_migration, plan_alias_update, execute_alias_migration,
+    build_alias_usage, alias_usage_summary, SOPHOS_TYPE_MAP,
     plan_to_dict, result_to_dict,
     plan_fwrule_migration, execute_fwrule_migration,
     planned_rule_to_dict, rule_result_to_dict,
@@ -38,16 +40,6 @@ from app.services.rollback_engine import (
 )
 
 migrate_bp = Blueprint("migrate", __name__)
-
-# Map migration_engine sophos_type strings to SDK xml_tag names for sophos_objects tracking
-SOPHOS_TYPE_MAP = {
-    "ip_host": "IPHost",
-    "ip_host_group": "IPHostGroup",
-    "fqdn_host": "FQDNHost",
-    "fqdn_host_group": "FQDNHostGroup",
-    "service": "Service",
-    "service_group": "ServiceGroup",
-}
 
 # Map URL category slugs to database table names
 CATEGORY_TABLE_MAP = {
@@ -132,7 +124,7 @@ def check_duplicates():
 
     duplicates = []
     for alias in aliases:
-        if alias.get("migration_status") in ("migrated", "skipped"):
+        if alias.get("migration_status") in ("migrated", "skipped", CHANGED_STATUS, REMOVED_STATUS):
             continue
         sophos_name = sanitize_sophos_name(alias["name"])
         if sophos_name.lower() in existing_lower:
@@ -181,12 +173,16 @@ def plan_aliases():
         return jsonify({"success": False, "message": f"Failed to fetch Sophos objects: {e}"}), 500
 
     alias_usage = _alias_usage(db_path)
+    tracked = _tracked_alias_objects(db_path, aliases)
     plans = []
     for alias in aliases:
         fqdn_override = fqdn_overrides.get(alias["name"])
         plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
                                     drop_invalid=alias["id"] in drop_invalid_ids,
                                     usage=alias_usage.get(alias["name"]))
+        if alias.get("migration_status") == CHANGED_STATUS:
+            plan_alias_update(plan, existing_names, tracked.get(alias["id"], []),
+                              describe_changes(alias.get("change_info")))
         plans.append(_mark_removed(plan_to_dict(plan), alias))
 
     log_activity(db_path, "dry_run", "aliases", details={"count": len(plans)})
@@ -219,6 +215,7 @@ def execute_aliases():
             client = get_client(app_config)
             existing_names = get_existing_object_names(app_config)
             alias_usage = _alias_usage(db_path)
+            tracked = _tracked_alias_objects(db_path, aliases)
 
             total = len(aliases)
             migrated = 0
@@ -233,22 +230,39 @@ def execute_aliases():
                 plan = plan_alias_migration(alias, existing_names, fqdn_override=fqdn_override,
                                             drop_invalid=alias["id"] in drop_invalid_ids,
                                             usage=alias_usage.get(alias["name"]))
+                was_changed = alias.get("migration_status") == CHANGED_STATUS
+                if was_changed:
+                    plan_alias_update(plan, existing_names, tracked.get(alias["id"], []),
+                                      describe_changes(alias.get("change_info")))
                 result = execute_alias_migration(client, plan)
-                update_migration_status(db_path, "aliases", [alias["id"]], result.status)
+                # A changed alias that cannot be migrated keeps its 'changed' flag
+                if not (was_changed and result.status == "skipped"):
+                    update_migration_status(db_path, "aliases", [alias["id"]], result.status)
 
                 details = result_to_dict(result)
                 if plan.drop_invalid and plan.invalid_entries:
                     details["dropped_invalid_entries"] = plan.invalid_entries
-                log_activity(db_path, "migrate", "aliases", alias["name"], alias["id"],
+                if result.success and plan.obsolete_objects:
+                    details["obsolete_removed"], details["obsolete_failed"] = \
+                        _remove_obsolete_alias_objects(app_config, db_path, alias["id"],
+                                                       plan.obsolete_objects)
+                    if details["obsolete_failed"]:
+                        result.error = "Updated; could not delete old object(s): " + "; ".join(
+                            f"{f['name']}: {f['error']}" for f in details["obsolete_failed"])
+                if was_changed:
+                    details["changes"] = get_change_fields(alias.get("change_info"))
+                log_activity(db_path, "update" if plan.action == "update" else "migrate",
+                             "aliases", alias["name"], alias["id"],
                              json.dumps(details),
                              "success" if result.success else "fail",
                              result.error if hasattr(result, "error") else None)
 
                 # Track created Sophos objects for rollback — also after a
                 # partial failure, so leftover members can be rolled back.
-                if plan.action == "create" and (result.objects_created or result.objects_reused):
+                if plan.action in ("create", "update") and (
+                        result.objects_created or result.objects_reused or result.objects_updated):
                     _track_alias_objects(db_path, alias["id"], plan, result)
-                if result.objects_created:
+                if result.objects_created or result.objects_updated:
                     cache_invalidate("existing_object_names")
 
                 if result.success:
@@ -292,6 +306,92 @@ def _mark_removed(plan_dict, item):
     return plan_dict
 
 
+def _tracked_alias_objects(db_path, aliases):
+    """Sophos objects created earlier per alias: {alias_id: [(name, type, is_member)]}."""
+    rows = get_sophos_objects_for_items(db_path, "aliases", [a["id"] for a in aliases])
+    return {
+        alias_id: [(r["sophos_name"], r["sophos_type"], bool(r["is_member"])) for r in objs]
+        for alias_id, objs in rows.items()
+    }
+
+
+def _remove_obsolete_alias_objects(app_config, db_path, alias_id, obsolete):
+    """Delete objects an updated alias no longer uses (groups first).
+
+    Returns (removed names, [{"name", "error"}]). An object still used
+    elsewhere on Sophos stays, with its error reported.
+    """
+    order = {"IPHostGroup": 0, "FQDNHostGroup": 0, "ServiceGroup": 0}
+    removed, failed = [], []
+    for name, sophos_type in sorted(obsolete, key=lambda o: order.get(o[1], 1)):
+        ok, error = remove_object(app_config, sophos_type, name)
+        if ok:
+            removed.append(name)
+            conn = get_db(db_path)
+            conn.execute(
+                "DELETE FROM sophos_objects WHERE source_table = 'aliases' AND source_id = ? "
+                "AND sophos_name = ? AND sophos_type = ?", (alias_id, name, sophos_type))
+            conn.commit()
+            conn.close()
+        else:
+            failed.append({"name": name, "error": error})
+    return removed, failed
+
+
+def _changed_rule_target(db_path, table, sophos_type, rule, existing_names, name_fn):
+    """Update target and change list for a rule changed in pfSense.
+
+    The target is the rule's name on Sophos: the tracked name from its
+    migration, else the name its old (migrated) description gives, else its
+    current name — whichever exists on Sophos. Returns (target or None,
+    changes); (None, None) for a rule that is not 'changed'.
+    """
+    if rule.get("migration_status") != CHANGED_STATUS:
+        return None, None
+    changes = describe_changes(rule.get("change_info"))
+    old_rule = dict(rule)
+    for col, (old, _new) in get_change_fields(rule.get("change_info")).items():
+        old_rule[col] = old
+    conn = get_db(db_path)
+    tracked = [r["sophos_name"] for r in conn.execute(
+        "SELECT sophos_name FROM sophos_objects WHERE source_table = ? AND source_id = ? "
+        "AND sophos_type = ? ORDER BY id DESC", (table, rule["id"], sophos_type))]
+    conn.close()
+    existing_lower = {n.lower(): n for n in existing_names}
+    for candidate in tracked + [name_fn(old_rule), name_fn(rule)]:
+        if candidate and candidate.lower() in existing_lower:
+            return existing_lower[candidate.lower()], changes
+    return None, changes
+
+
+def _fw_rule_name(rule):
+    """Sophos name of a firewall rule (as plan_fwrule_migration builds it)."""
+    base = rule.get("descr") or f"pf_rule_{rule.get('tracker') or rule['id']}"
+    return sanitize_sophos_name(base) or f"pf_rule_{rule['id']}"
+
+
+def _nat_rule_name(rule):
+    """Sophos name of a NAT rule (as plan_nat_migration builds it)."""
+    return sanitize_sophos_name(rule.get("descr") or f"pf_nat_{rule['id']}") or f"pf_nat_{rule['id']}"
+
+
+def _track_rule(db_path, table, item_id, sophos_type, result):
+    """Track the Sophos rule of a created/updated rule for rollback."""
+    conn = get_db(db_path)
+    if result.replaced_name:
+        conn.execute(
+            "DELETE FROM sophos_objects WHERE source_table = ? AND source_id = ? "
+            "AND sophos_type = ? AND sophos_name = ?",
+            (table, item_id, sophos_type, result.replaced_name))
+        conn.commit()
+    tracked = {r["sophos_name"].lower() for r in conn.execute(
+        "SELECT sophos_name FROM sophos_objects WHERE source_table = ? AND source_id = ? "
+        "AND sophos_type = ?", (table, item_id, sophos_type))}
+    conn.close()
+    if result.rule_name and result.rule_name.lower() not in tracked:
+        insert_sophos_object(db_path, table, item_id, result.rule_name, sophos_type)
+
+
 def _track_alias_objects(db_path, alias_id, plan, result):
     """Track Sophos objects of an alias migration for rollback.
 
@@ -309,7 +409,8 @@ def _track_alias_objects(db_path, alias_id, plan, result):
     }
     conn.close()
 
-    to_track = set(result.objects_created) | set(result.objects_reused)
+    to_track = (set(result.objects_created) | set(result.objects_reused)
+                | set(result.objects_updated))
     member_ids = []
     parent_id = None
 
@@ -366,6 +467,25 @@ def migrate_virtual_ips():
     return render_template("migrate_virtualips.html", vips=vips)
 
 
+@migrate_bp.route("/migrate/virtual-ips/acknowledge", methods=["POST"])
+def acknowledge_virtual_ips():
+    """AJAX: Mark pfSense changes of virtual IPs as handled on Sophos."""
+    data = request.get_json() or {}
+    db_path = current_app.config["DATABASE_PATH"]
+    vips = get_table_items(db_path, "virtual_ips")
+    ids = [int(i) for i in data.get("vip_ids", [])] or [
+        v["id"] for v in vips if v.get("migration_status") == CHANGED_STATUS]
+    by_id = {v["id"]: v for v in vips}
+    updated = acknowledge_changes(db_path, "virtual_ips", ids)
+    for vip_id in ids:
+        vip = by_id.get(vip_id)
+        if vip and vip.get("migration_status") == CHANGED_STATUS:
+            log_activity(db_path, "acknowledge_change", "virtual_ips",
+                         vip.get("descr") or vip.get("subnet"), vip_id,
+                         {"changes": get_change_fields(vip.get("change_info"))})
+    return jsonify({"success": True, "updated": updated})
+
+
 @migrate_bp.route("/migrate/virtual-ips/skip", methods=["POST"])
 def skip_virtual_ips():
     """AJAX: Mark all Virtual IPs as skipped."""
@@ -405,10 +525,12 @@ def analyze_services():
         from app.models.database import get_db
         conn = get_db(db_path)
         rows = conn.execute(
-            "SELECT sophos_name FROM sophos_objects WHERE sophos_type = 'Service'"
+            "SELECT sophos_name, source_table FROM sophos_objects WHERE sophos_type = 'Service'"
         ).fetchall()
         conn.close()
         created_service_names = {r["sophos_name"] for r in rows}
+        # Alias port services are used through their alias, not matched by port
+        rule_service_names = {r["sophos_name"] for r in rows if r["source_table"] != "aliases"}
 
         # Get migrated alias names for service matching
         aliases = get_table_items(db_path, "aliases")
@@ -417,7 +539,7 @@ def analyze_services():
 
         services = analyze_required_services(
             fw_rules, nat_rules, existing_services,
-            migrated_alias_names, created_service_names)
+            migrated_alias_names, created_service_names, rule_service_names)
 
         return jsonify({"success": True, "services": services})
     except Exception as e:
@@ -667,7 +789,7 @@ def check_fwrule_duplicates():
 
     duplicates = []
     for rule in rules:
-        if rule.get("migration_status") in ("migrated", "skipped"):
+        if rule.get("migration_status") in ("migrated", "skipped", CHANGED_STATUS, REMOVED_STATUS):
             continue
         descr = rule.get("descr") or ""
         tracker = rule.get("tracker") or str(rule["id"])
@@ -739,6 +861,8 @@ def plan_firewall_rules():
     prev_name = None
     for rule in rules:
         nat_dest = nat_lookup.get(rule.get("associated_rule_id", ""), "")
+        update_target, changes = _changed_rule_target(
+            db_path, "firewall_rules", "FirewallRule", rule, existing_rule_names, _fw_rule_name)
         plan = plan_fwrule_migration(
             rule, zone_maps, network_maps,
             existing_rule_names, existing_services,
@@ -750,9 +874,10 @@ def plan_firewall_rules():
             sophos_ip_lookup=sophos_ip_lookup,
             public_ip_mappings=public_ip_maps,
             nat_rule=nat_rule_lookup.get(rule.get("associated_rule_id") or ""),
+            update_target=update_target, changes=changes,
         )
         plans.append(_mark_removed(planned_rule_to_dict(plan), rule))
-        if plan.action == "create":
+        if plan.action in ("create", "update"):
             prev_name = plan.rule_name
 
     log_activity(db_path, "dry_run", "firewall_rules", details={"count": len(plans)})
@@ -814,6 +939,9 @@ def execute_firewall_rules():
                                   "status": "migrating"})
 
                 nat_dest = nat_lookup.get(rule.get("associated_rule_id", ""), "")
+                update_target, changes = _changed_rule_target(
+                    db_path, "firewall_rules", "FirewallRule", rule,
+                    existing_rule_names, _fw_rule_name)
                 plan = plan_fwrule_migration(
                     rule, zone_maps, network_maps,
                     existing_rule_names, existing_services,
@@ -825,23 +953,28 @@ def execute_firewall_rules():
                     sophos_ip_lookup=sophos_ip_lookup,
                     public_ip_mappings=public_ip_maps,
                     nat_rule=nat_rule_lookup.get(rule.get("associated_rule_id") or ""),
+                    update_target=update_target, changes=changes,
                 )
                 result = execute_fwrule_migration(client, plan)
-                update_migration_status(db_path, "firewall_rules", [rule["id"]], result.status)
+                # A changed rule that cannot be migrated keeps its 'changed' flag
+                if not (changes is not None and result.status == "skipped"):
+                    update_migration_status(db_path, "firewall_rules", [rule["id"]], result.status)
 
-                log_activity(db_path, "migrate", "firewall_rules", rule_descr, rule["id"],
-                             json.dumps(rule_result_to_dict(result)),
+                details = rule_result_to_dict(result)
+                if changes is not None:
+                    details["changes"] = get_change_fields(rule.get("change_info"))
+                log_activity(db_path, "update" if plan.action == "update" else "migrate",
+                             "firewall_rules", rule_descr, rule["id"],
+                             json.dumps(details),
                              "success" if result.success else "fail",
                              result.error if hasattr(result, "error") else None)
 
                 if result.success:
                     migrated += 1
                     cache_invalidate("existing_fw_rule_names")
-                    if plan.action == "create":
+                    if plan.action in ("create", "update"):
                         prev_name = plan.rule_name
-                        insert_sophos_object(
-                            db_path, "firewall_rules", rule["id"],
-                            result.rule_name, "FirewallRule")
+                        _track_rule(db_path, "firewall_rules", rule["id"], "FirewallRule", result)
                 else:
                     failed += 1
 
@@ -1140,7 +1273,7 @@ def check_nat_duplicates():
 
     duplicates = []
     for rule in rules:
-        if rule.get("migration_status") in ("migrated", "skipped"):
+        if rule.get("migration_status") in ("migrated", "skipped", CHANGED_STATUS, REMOVED_STATUS):
             continue
         descr = rule.get("descr") or ""
         name_base = descr if descr else f"pf_nat_{rule['id']}"
@@ -1204,6 +1337,8 @@ def plan_nat_rules():
     plans = []
     prev_name = None
     for rule in rules:
+        update_target, changes = _changed_rule_target(
+            db_path, "nat_rules", "NATRule", rule, existing_nat_names, _nat_rule_name)
         plan = plan_nat_migration(
             rule, existing_nat_names, existing_services,
             existing_object_names, migrated_alias_names,
@@ -1211,9 +1346,10 @@ def plan_nat_rules():
             alias_address_lookup=alias_address_lookup,
             orig_dest_override=orig_dest_override,
             public_ip_mappings=public_ip_maps,
+            update_target=update_target, changes=changes,
         )
         plans.append(_mark_removed(planned_nat_to_dict(plan), rule))
-        if plan.action == "create":
+        if plan.action in ("create", "update"):
             prev_name = plan.rule_name
 
     log_activity(db_path, "dry_run", "nat_rules", details={"count": len(plans)})
@@ -1270,6 +1406,8 @@ def execute_nat_rules():
                                   "item_id": rule["id"], "item_name": rule_descr,
                                   "status": "migrating"})
 
+                update_target, changes = _changed_rule_target(
+                    db_path, "nat_rules", "NATRule", rule, existing_nat_names, _nat_rule_name)
                 plan = plan_nat_migration(
                     rule, existing_nat_names, existing_services,
                     existing_object_names, migrated_alias_names,
@@ -1277,23 +1415,28 @@ def execute_nat_rules():
                     alias_address_lookup=alias_address_lookup,
                     orig_dest_override=orig_dest_override,
                     public_ip_mappings=public_ip_maps,
+                    update_target=update_target, changes=changes,
                 )
                 result = execute_nat_migration(client, plan)
-                update_migration_status(db_path, "nat_rules", [rule["id"]], result.status)
+                # A changed rule that cannot be migrated keeps its 'changed' flag
+                if not (changes is not None and result.status == "skipped"):
+                    update_migration_status(db_path, "nat_rules", [rule["id"]], result.status)
 
-                log_activity(db_path, "migrate", "nat_rules", rule_descr, rule["id"],
-                             json.dumps(nat_result_to_dict(result)),
+                details = nat_result_to_dict(result)
+                if changes is not None:
+                    details["changes"] = get_change_fields(rule.get("change_info"))
+                log_activity(db_path, "update" if plan.action == "update" else "migrate",
+                             "nat_rules", rule_descr, rule["id"],
+                             json.dumps(details),
                              "success" if result.success else "fail",
                              result.error if hasattr(result, "error") else None)
 
                 if result.success:
                     migrated += 1
                     cache_invalidate("existing_nat_rule_names")
-                    if plan.action == "create":
+                    if plan.action in ("create", "update"):
                         prev_name = plan.rule_name
-                        insert_sophos_object(
-                            db_path, "nat_rules", rule["id"],
-                            result.rule_name, "NATRule")
+                        _track_rule(db_path, "nat_rules", rule["id"], "NATRule", result)
                 else:
                     failed += 1
 

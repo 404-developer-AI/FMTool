@@ -445,6 +445,7 @@
 
         for (const plan of plans) {
             const actionClass = plan.action === 'create' ? 'dryrun-create' :
+                                plan.action === 'update' ? 'dryrun-update' :
                                 plan.action === 'exists' ? 'dryrun-exists' : 'dryrun-skip';
 
             const levels = new Set();
@@ -468,7 +469,7 @@
             html += `<div class="dryrun-details">`;
             html += `<div class="dryrun-reason">${escapeHtml(plan.reason)}</div>`;
 
-            if (plan.rule_params && plan.action === 'create') {
+            if (plan.rule_params && (plan.action === 'create' || plan.action === 'update')) {
                 const p = plan.rule_params;
                 html += '<div class="planned-objects">';
                 html += `<div class="planned-object"><span class="object-type">Status</span><span class="object-name">${escapeHtml(p.status || '')}</span></div>`;
@@ -973,7 +974,7 @@
         return Array.from(document.querySelectorAll('.rule-checkbox:checked'))
             .filter(cb => {
                 const row = cb.closest('.migrate-row');
-                return row && row.dataset.status === 'migrated';
+                return row && ['migrated', 'changed', 'removed'].includes(row.dataset.status);
             })
             .map(cb => parseInt(cb.value));
     }
